@@ -1,0 +1,9 @@
+# Chặn file dữ liệu quá lớn (>100MB GitHub sẽ báo lỗi từ chối push)
+dataset/*.csv
+
+# Chặn khóa bí mật SSL của Aiven (tuyệt đối không đẩy lên GitHub)
+aiven/
+
+# File rác
+.ipynb_checkpoints/
+__pycache__/
