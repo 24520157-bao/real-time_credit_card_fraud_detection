@@ -1,0 +1,1 @@
+{"class":"org.apache.spark.ml.feature.VectorAssembler","timestamp":1797180728613,"sparkVersion":"4.0.5","uid":"VectorAssembler_6523700f621f","paramMap":{"inputCols":["Amount"],"outputCol":"unscaled_ta"},"defaultParamMap":{"handleInvalid":"error","outputCol":"VectorAssembler_6523700f621f__output"}}
