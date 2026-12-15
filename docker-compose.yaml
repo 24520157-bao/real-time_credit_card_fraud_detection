@@ -108,7 +108,7 @@ services:
       MONGO_URI: mongodb://mongodb:27017
       MONGO_DB_NAME: fraud_detection_db
       MONGO_COLLECTION_NAME: transactions_log
-      MONGO_HEARTBEAT_COLLECTION: service_heartbeats
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
       THRESHOLD_PATH: /app/models/threshold.json
       HEARTBEAT_TIMEOUT_SEC: ${HEARTBEAT_TIMEOUT_SEC:-10}
       ALLOW_DB_RESET: ${ALLOW_DB_RESET:-false}
@@ -181,7 +181,7 @@ services:
       MONGO_URI: mongodb://mongodb:27017
       MONGO_DB_NAME: fraud_detection_db
       MONGO_COLLECTION_NAME: transactions_log
-      MONGO_HEARTBEAT_COLLECTION: service_heartbeats
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
       MODEL_PATH: /app/models/fraud_rf_v2
       MODEL_IF_PATH: /app/models/isolation_forest.joblib
       THRESHOLD_PATH: /app/models/threshold.json
@@ -190,6 +190,7 @@ services:
       SCORING_MODE: hybrid
       PUBLISH_ALERTS: "true"
       HEARTBEAT_ENABLED: "true"
+      HEARTBEAT_INTERVAL_SEC: "3"
       SPARK_DRIVER_MEMORY: 768m
     cpus: "1.5"
     mem_limit: 1280m
@@ -216,7 +217,7 @@ services:
       MONGO_URI: mongodb://mongodb:27017
       MONGO_DB_NAME: fraud_detection_db
       MONGO_COLLECTION_NAME: transactions_log
-      MONGO_HEARTBEAT_COLLECTION: service_heartbeats
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
       WATCHED_SERVICE: consumer-hybrid-v3
       SERVICE_NAME: fallback-rule-worker
       MODEL_VERSION: fallback_rules

@@ -56,7 +56,15 @@ assert build_match("demo-01", "rf_v2") == {"run_id": "demo-01", "model_version":
 assert "$expr" in build_match("demo-01", "Tất cả", "MEDIUM_ZERODAY")
 
 all_pipe = build_kpi_pipeline("demo-01", "Tất cả", "MEDIUM_ZERODAY")
-assert any("$group" in st and st["$group"].get("_id") == "$transaction_id" for st in all_pipe)
+assert not any("$sort" in st for st in all_pipe)
+dedup_stages = [st for st in all_pipe if "$group" in st and st["$group"].get("_id") == "$transaction_id"]
+assert len(dedup_stages) == 1 and "$top" in dedup_stages[0]["$group"]["doc"]
+assert set(dedup_stages[0]["$group"]["doc"]["$top"]["output"].keys()) == {
+    "_tier",
+    "actual_class",
+    "latency_ms",
+    "Amount",
+}
 single_pipe = build_kpi_pipeline("demo-01", "hybrid_v3", "Tất cả")
 assert not any("$group" in st and st["$group"].get("_id") == "$transaction_id" for st in single_pipe)
 st_pipe = build_shadow_twin_pipeline("demo-01")
@@ -106,6 +114,20 @@ assert abs(zd_metrics["precision"] - (23 / 25 * 100.0)) < 1e-9
 assert abs(zd_metrics["recall"] - (23 / 25 * 100.0)) < 1e-9
 assert compute_metrics({"p95_latency": [None]})["p95_latency"] == 0.0
 
+unlabeled = compute_metrics(
+    {"total": 1, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "flagged": 1, "avg_latency": 12.0, "flagged_amount": 250.0}
+)
+assert unlabeled["flagged"] == 1
+assert unlabeled["precision"] == 0.0
+assert unlabeled["recall"] == 0.0
+assert unlabeled["flagged_amount"] == 250.0
+
+mixed = compute_metrics(
+    {"total": 10, "tp": 2, "fp": 1, "fn": 1, "tn": 4, "flagged": 5, "avg_latency": 20.0, "flagged_amount": 500.0}
+)
+assert mixed["flagged"] == 5
+assert abs(mixed["precision"] - (2 / 3 * 100.0)) < 1e-9
+
 # 5. Legacy doc backward compatibility
 legacy_fraud = {"transaction_id": "TX-OLD-1", "status": "FRAUD", "prediction": 1, "Amount": 200.0}
 legacy_legit = {"transaction_id": "TX-OLD-2", "status": "LEGIT", "prediction": 0, "Amount": 20.0}
@@ -128,13 +150,46 @@ assert list(df["mode_label"]) == ["NORMAL", "NORMAL", "NORMAL"]
 # 6. DEGRADED_MODE heartbeat evaluation
 now = 1000.0
 assert evaluate_system_status(
-    {"status": "ALIVE", "last_seen": 997.0}, {"mode": "STANDBY", "degraded_mode": False}, now, 10.0
+    {"status": "ALIVE", "last_seen": 997.0},
+    {"mode": "STANDBY", "degraded_mode": False, "last_seen": 998.0},
+    now,
+    10.0,
 )["is_degraded"] is False
 assert evaluate_system_status(
-    {"status": "ALIVE", "last_seen": 997.0}, {"mode": "DEGRADED_MODE", "degraded_mode": True}, now, 10.0
+    {"status": "ALIVE", "last_seen": 997.0},
+    {"mode": "DEGRADED_MODE", "degraded_mode": True, "last_seen": 998.0},
+    now,
+    10.0,
 )["is_degraded"] is True
 assert evaluate_system_status(
-    {"status": "ALIVE", "last_seen": 985.0}, {"mode": "STANDBY", "degraded_mode": False}, now, 10.0
+    {"status": "ALIVE", "last_seen": 985.0},
+    {"mode": "STANDBY", "degraded_mode": False, "last_seen": 998.0},
+    now,
+    10.0,
+)["is_degraded"] is True
+assert evaluate_system_status(
+    {"status": "ALIVE", "last_seen": 997.0},
+    {"mode": "DEGRADED_MODE", "degraded_mode": True, "last_seen": 985.0},
+    now,
+    10.0,
+)["is_degraded"] is False
+assert evaluate_system_status(
+    {"status": "ALIVE", "last_seen": 997.0},
+    {"mode": "DEGRADED_MODE", "degraded_mode": True},
+    now,
+    10.0,
+)["is_degraded"] is False
+assert evaluate_system_status(
+    {"status": "ALIVE", "last_seen": 997.0},
+    {"mode": "DEGRADED_MODE", "degraded_mode": True, "last_seen": float("nan")},
+    now,
+    10.0,
+)["is_degraded"] is False
+assert evaluate_system_status(
+    {"status": "STOPPED", "last_seen": 999.0},
+    {"mode": "DEGRADED_MODE", "degraded_mode": True, "last_seen": 985.0},
+    now,
+    10.0,
 )["is_degraded"] is True
 assert evaluate_system_status(
     {"status": "STOPPED", "last_seen": 999.0}, None, now, 10.0
@@ -156,11 +211,14 @@ hyb_zd = [d for d in hyb if d["risk_tier"] == "MEDIUM_ZERODAY"]
 assert len(hyb_zd) == 10
 assert all(
     d["prediction"] == 0
+    and d["status"] == "SUSPICIOUS_ZERODAY"
     and d["is_synthetic_zeroday"] is True
     and 0.05 <= d["fraud_score"] <= 0.25
     and 0.65 <= d["anomaly_score"] <= 0.85
     for d in hyb_zd
 )
+assert all(d["status"] == "FRAUD" for d in hyb if d["risk_tier"] == "HIGH")
+assert all(d["status"] == "LEGIT" for d in hyb if d["risk_tier"] == "LOW")
 assert len([d for d in rf if d["risk_tier"] == "MEDIUM_ZERODAY"]) == 0
 assert any(h["_id"] == "consumer-hybrid-v3" and h["status"] == "ALIVE" for h in hb_normal)
 

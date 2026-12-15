@@ -62,8 +62,15 @@ def update_ready_state(
     return failures
 
 
-def is_primary_healthy(hb_doc: dict | None, now: float, timeout_sec: float) -> bool:
+def is_primary_healthy(
+    hb_doc: dict | None,
+    now: float,
+    timeout_sec: float,
+    started_at: float | None = None,
+) -> bool:
     # TODO(TEAM-TV2): Đảm bảo consumer-hybrid-v3 ghi heartbeat _id="consumer-hybrid-v3" (status="ALIVE", last_seen=time.time()) mỗi 3s vào service_heartbeats để Circuit Breaker tự hạ về STANDBY.
+    if hb_doc is None:
+        return started_at is not None and (now - started_at) <= max(timeout_sec, 20.0)
     if not isinstance(hb_doc, dict) or hb_doc.get("status") != "ALIVE":
         return False
     last_seen = _finite_num(hb_doc.get("last_seen"))
@@ -91,6 +98,7 @@ def parse_transaction(raw: bytes | None) -> dict | None:
         "event_timestamp": _finite_num(data.get("event_timestamp")),
         "Time": _finite_num(data.get("Time")),
         "Class": _finite_num(data.get("Class")),
+        "is_synthetic_zeroday": data.get("is_synthetic_zeroday") is True,
     }
     for col in FEATURE_COLS:
         val = _finite_num(data.get(col))
@@ -152,7 +160,7 @@ def build_fallback_doc(tx: dict, processed_at: float, model_version: str = "fall
         "Time": tx.get("Time"),
         "Amount": float(tx["Amount"]),
         "actual_class": int(raw_class) if raw_class is not None else None,
-        "is_synthetic_zeroday": False,
+        "is_synthetic_zeroday": tx.get("is_synthetic_zeroday") is True,
         "prediction": pred,
         "fraud_score": fraud_score,
         "anomaly_score": None,
@@ -201,6 +209,128 @@ def _write_heartbeat(hb_col, service_name: str, watched_service: str, degraded: 
     )
 
 
+def sync_heartbeat_if_due(
+    hb_col,
+    watched_service: str,
+    service_name: str,
+    prev_degraded: bool | None,
+    last_hb_check: float,
+    now: float,
+    timeout_sec: float,
+    poll_interval: float,
+    started_at: float,
+) -> tuple[bool, float]:
+    if prev_degraded is not None and (now - last_hb_check) < poll_interval:
+        return prev_degraded, last_hb_check
+
+    hb_doc = hb_col.find_one({"_id": watched_service})
+    degraded = not is_primary_healthy(hb_doc, now, timeout_sec, started_at=started_at)
+    _write_heartbeat(hb_col, service_name, watched_service, degraded, now)
+    if prev_degraded is not None and degraded != prev_degraded:
+        transition = "STANDBY -> DEGRADED_MODE" if degraded else "DEGRADED_MODE -> STANDBY"
+        print(f"[fallback-worker] Circuit Breaker {transition}", flush=True)
+    elif prev_degraded is None:
+        init_mode = "DEGRADED_MODE" if degraded else "STANDBY"
+        print(f"[fallback-worker] Initial mode={init_mode}", flush=True)
+    return degraded, now
+
+
+def _sleep_with_stop(seconds: int, is_stopping) -> None:
+    for _ in range(seconds):
+        if is_stopping():
+            break
+        time.sleep(1)
+
+
+def poll_and_process_once(
+    consumer,
+    producer,
+    tx_col,
+    alert_topic: str,
+    model_version: str,
+    degraded: bool,
+    backoff: int,
+    consecutive_failures: int,
+    is_stopping,
+    ready_file: str = READY_FILE,
+    sleep_fn=_sleep_with_stop,
+) -> tuple[int, int]:
+    first_offsets: dict = {}
+    last_offsets: dict = {}
+    parsed_txs: list[dict] = []
+
+    try:
+        records = consumer.poll(timeout_ms=1000)
+        if not records:
+            consecutive_failures = update_ready_state(True, consecutive_failures, ready_file=ready_file)
+            return 1, consecutive_failures
+
+        for tp, msgs in records.items():
+            for msg in msgs:
+                if is_stopping():
+                    try:
+                        consumer.seek(tp, msg.offset)
+                    except Exception:
+                        pass
+                    break
+                first_offsets.setdefault(tp, msg.offset)
+                last_offsets[tp] = msg.offset
+                if not degraded:
+                    continue
+                tx = parse_transaction(msg.value)
+                if tx is None:
+                    print(
+                        f"[fallback-worker][WARN] Skipping invalid message partition={tp.partition} offset={msg.offset}",
+                        flush=True,
+                    )
+                    continue
+                parsed_txs.append(tx)
+
+        if degraded and parsed_txs:
+            processed_at = time.time()
+            docs = [build_fallback_doc(tx, processed_at, model_version) for tx in parsed_txs]
+            ops = [
+                UpdateOne(
+                    {"transaction_id": d["transaction_id"], "model_version": d["model_version"]},
+                    {"$set": d},
+                    upsert=True,
+                )
+                for d in docs
+            ]
+            tx_col.bulk_write(ops, ordered=False)
+            alerts = [build_alert_payload(d) for d in docs if d["prediction"] == 1]
+            futures = [producer.send(alert_topic, value=a) for a in alerts]
+            if futures:
+                producer.flush()
+                for fut in futures:
+                    fut.get(timeout=10)
+            print(
+                f"[fallback-worker][DEGRADED_MODE] {len(docs)} tx | {len(alerts)} SEND_OTP",
+                flush=True,
+            )
+
+        if last_offsets:
+            consumer.commit(
+                offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
+            )
+        consecutive_failures = update_ready_state(True, consecutive_failures, ready_file=ready_file)
+        return 1, consecutive_failures
+    except Exception as exc:
+        mode_name = "DEGRADED_MODE" if degraded else "STANDBY"
+        print(f"[fallback-worker][ERROR] {mode_name} processing failed ({type(exc).__name__})", flush=True)
+        consecutive_failures = update_ready_state(False, consecutive_failures, ready_file=ready_file)
+        for tp, off in first_offsets.items():
+            try:
+                consumer.seek(tp, off)
+            except Exception as seek_exc:
+                print(
+                    f"[fallback-worker][ERROR] Kafka seek failed ({type(seek_exc).__name__})",
+                    flush=True,
+                )
+        sleep_fn(backoff, is_stopping)
+        return min(backoff * 2, 30), consecutive_failures
+
+
 def main():
     bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
     input_topic = os.getenv("INPUT_TOPIC", "transactions_input")
@@ -209,7 +339,7 @@ def main():
     mongo_uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017")
     mongo_db = os.getenv("MONGO_DB_NAME", "fraud_detection_db")
     tx_col_name = os.getenv("MONGO_COLLECTION_NAME", "transactions_log")
-    hb_col_name = os.getenv("MONGO_HEARTBEAT_COLLECTION", "service_heartbeats")
+    hb_col_name = os.getenv("HEARTBEAT_COLLECTION_NAME", "service_heartbeats")
     watched_service = os.getenv("WATCHED_SERVICE", "consumer-hybrid-v3")
     service_name = os.getenv("SERVICE_NAME", "fallback-rule-worker")
     model_version = os.getenv("MODEL_VERSION", "fallback_rules")
@@ -261,8 +391,9 @@ def main():
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    started_at = time.time()
     prev_degraded: bool | None = None
-    last_hb_write = 0.0
+    last_hb_check = 0.0
     consecutive_failures = 0
     backoff = 1
 
@@ -270,97 +401,36 @@ def main():
         while not stopping:
             now = time.time()
             try:
-                hb_doc = hb_col.find_one({"_id": watched_service})
-                degraded = not is_primary_healthy(hb_doc, now, timeout_sec)
-                if degraded != prev_degraded or (now - last_hb_write) >= poll_interval:
-                    _write_heartbeat(hb_col, service_name, watched_service, degraded, now)
-                    last_hb_write = now
-                    if prev_degraded is not None and degraded != prev_degraded:
-                        transition = "STANDBY -> DEGRADED_MODE" if degraded else "DEGRADED_MODE -> STANDBY"
-                        print(f"[fallback-worker] Circuit Breaker {transition}", flush=True)
-                    elif prev_degraded is None:
-                        init_mode = "DEGRADED_MODE" if degraded else "STANDBY"
-                        print(f"[fallback-worker] Initial mode={init_mode}", flush=True)
-                    prev_degraded = degraded
-                consecutive_failures = update_ready_state(True, consecutive_failures)
+                degraded, last_hb_check = sync_heartbeat_if_due(
+                    hb_col,
+                    watched_service,
+                    service_name,
+                    prev_degraded,
+                    last_hb_check,
+                    now,
+                    timeout_sec,
+                    poll_interval,
+                    started_at,
+                )
+                prev_degraded = degraded
             except Exception as exc:
                 print(f"[fallback-worker][ERROR] Heartbeat check failed ({type(exc).__name__})", flush=True)
                 consecutive_failures = update_ready_state(False, consecutive_failures)
-                time.sleep(1)
-                continue
-
-            records = consumer.poll(timeout_ms=1000)
-            if not records:
-                continue
-
-            first_offsets: dict = {}
-            last_offsets: dict = {}
-            parsed_txs: list[dict] = []
-
-            for tp, msgs in records.items():
-                for msg in msgs:
-                    if stopping:
-                        consumer.seek(tp, msg.offset)
-                        break
-                    first_offsets.setdefault(tp, msg.offset)
-                    last_offsets[tp] = msg.offset
-                    if not degraded:
-                        continue
-                    tx = parse_transaction(msg.value)
-                    if tx is None:
-                        print(
-                            f"[fallback-worker][WARN] Skipping invalid message partition={tp.partition} offset={msg.offset}",
-                            flush=True,
-                        )
-                        continue
-                    parsed_txs.append(tx)
-
-            if not degraded:
-                if last_offsets:
-                    consumer.commit(
-                        offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
-                    )
-                continue
-
-            try:
-                if parsed_txs:
-                    processed_at = time.time()
-                    docs = [build_fallback_doc(tx, processed_at, model_version) for tx in parsed_txs]
-                    ops = [
-                        UpdateOne(
-                            {"transaction_id": d["transaction_id"], "model_version": d["model_version"]},
-                            {"$set": d},
-                            upsert=True,
-                        )
-                        for d in docs
-                    ]
-                    tx_col.bulk_write(ops, ordered=False)
-                    alerts = [build_alert_payload(d) for d in docs if d["prediction"] == 1]
-                    futures = [producer.send(alert_topic, value=a) for a in alerts]
-                    if futures:
-                        producer.flush()
-                        for fut in futures:
-                            fut.get(timeout=10)
-                    print(
-                        f"[fallback-worker][DEGRADED_MODE] {len(docs)} tx | {len(alerts)} SEND_OTP",
-                        flush=True,
-                    )
-                if last_offsets:
-                    consumer.commit(
-                        offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
-                    )
-                consecutive_failures = update_ready_state(True, consecutive_failures)
-                backoff = 1
-            except Exception as exc:
-                print(f"[fallback-worker][ERROR] Degraded processing failed ({type(exc).__name__})", flush=True)
-                consecutive_failures = update_ready_state(False, consecutive_failures)
-                for tp, off in first_offsets.items():
-                    consumer.seek(tp, off)
-                for _ in range(backoff):
-                    if stopping:
-                        break
-                    time.sleep(1)
+                _sleep_with_stop(backoff, lambda: stopping)
                 backoff = min(backoff * 2, 30)
+                continue
+
+            backoff, consecutive_failures = poll_and_process_once(
+                consumer,
+                producer,
+                tx_col,
+                alert_topic,
+                model_version,
+                degraded,
+                backoff,
+                consecutive_failures,
+                lambda: stopping,
+            )
     finally:
         try:
             os.remove(READY_FILE)

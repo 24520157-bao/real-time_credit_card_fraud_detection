@@ -43,6 +43,7 @@
 - **Tương thích ngược trên Dashboard:** Lọc/tô màu ưu tiên theo `risk_tier`; nếu bản ghi cũ thiếu trường thì fallback `risk_tier` (`"HIGH"` khi `status=="FRAUD"` hoặc `prediction==1`, ngược lại `"LOW"`), `recommended_action` (`BLOCK_CARD`/`SEND_OTP`/`ALLOW`), và chỉ vẽ Scatter trên bản ghi có `anomaly_score` không null (`hybrid_v3`).
 
 ### 3.2. MongoDB `fraud_detection_db.service_heartbeats`
+- **Biến môi trường thống nhất:** `HEARTBEAT_COLLECTION_NAME=service_heartbeats` *(dùng chung cho `consumer-hybrid-v3`, `fallback-rule-worker`, `dashboard`)* và `HEARTBEAT_INTERVAL_SEC=3` *(cho `consumer-hybrid-v3`)*.
 - `_id: "consumer-hybrid-v3"` *(TV2 ghi mỗi 3s)*: `service`, `model_version`, `last_seen`, `status` (`ALIVE` | `STOPPED`).
 - `_id: "fallback-rule-worker"` *(TV3 ghi mỗi 2s)*: `service`, `mode` (`STANDBY` | `DEGRADED_MODE`), `degraded_mode` (`bool`), `last_seen`, `watched_service: "consumer-hybrid-v3"`.
 
@@ -79,12 +80,12 @@
 - Hoàn thiện `services/producer/app.py` với `--mode demo|zeroday|loadtest` (đọc CSV dạng streaming/giới hạn để không vượt `mem_limit: 384m` khi chạy `creditcard.csv`) và xuất `images/hybrid_comparison.png`.
 
 ### TV2 — Spark Hybrid Consumer & AlertNotifier (`feat/tv2-streaming-alerting`)
-- **Consumer (`services/consumer/`):** đổi `Dockerfile` sang `COPY services/consumer/*.py ./`; ghim `scikit-learn==1.9.1` + `joblib` trong `requirements.txt`; cập nhật `app.py` đọc `SCORING_MODE` (`rf_only`/`hybrid`), `PUBLISH_ALERTS`, `HEARTBEAT_ENABLED` (cập nhật `service_heartbeats` 3s/lần), nối `HybridScorer`, thêm index `(run_id, model_version, processed_at)` và cập nhật `test_consumer.py`.
+- **Consumer (`services/consumer/`):** đổi `Dockerfile` sang `COPY services/consumer/*.py ./`; ghim `scikit-learn==1.9.1` + `joblib` trong `requirements.txt`; cập nhật `app.py` đọc `SCORING_MODE` (`rf_only`/`hybrid`), `PUBLISH_ALERTS`, `HEARTBEAT_ENABLED`, `HEARTBEAT_COLLECTION_NAME` (`service_heartbeats`) & `HEARTBEAT_INTERVAL_SEC` (`3`), nối `HybridScorer`, thêm index `(run_id, model_version, processed_at)` và cập nhật `test_consumer.py`.
 - **Alert Worker (`services/alert_worker/`):** tạo `notifier.py`, `test_notifier.py`, `requirements.txt` (Telegram/Discord + cooldown + nhãn `[DEGRADED_MODE]`) và nối vào `send_alerts()` trong `services/alert_worker/app.py`.
 
 ### TV3 — Hạ tầng, Fallback, Dashboard & Tích hợp (`feat/docker-stage-3`, `feat/docker-stage-4-5`)
 - Merge **PR #4** (`feat/docker-stage-3`) vào `main` và thông báo TV1, TV2 `git pull origin main`.
-- Trên **PR #5** (`feat/docker-stage-4-5`): sau khi Merge #1 & #2 vào `main`, rebase nhánh lên `main`, đổi `status` của `MEDIUM_ZERODAY` trong `services/dashboard/seed_mock_mongo.py` sang `"SUSPICIOUS_ZERODAY"` cho khớp Contract 3.1, chạy đủ 3 bài test Demo Checklist, bổ sung ảnh kết quả vào `README.md` và merge PR #5.
+- Trên **PR #5** (`feat/docker-stage-4-5`): đã hoàn tất các mục Must fix (#1–4) & Should fix (#5–9) PR #5 (`fallback_hb` timeout guard, Kafka error handling ở `STANDBY`/`DEGRADED_MODE`, startup grace & heartbeat polling throttle, giữ `is_synthetic_zeroday`, index `model_version` + `$top` KPI, giữ Shadow Twin/Scatter khi lọc rỗng, `SUSPICIOUS_ZERODAY` trong `seed_mock_mongo.py`, thống nhất `HEARTBEAT_COLLECTION_NAME` & `HEARTBEAT_INTERVAL_SEC`); sau khi Merge #1 & #2 vào `main`, rebase nhánh lên `main`, chạy đủ 3 bài test Demo Checklist, bổ sung ảnh kết quả vào `README.md` và merge PR #5.
 
 ---
 
@@ -106,5 +107,5 @@
 - [ ] **Merge #0 (`PR #4`):** Code Chặng 3 (11 trường an toàn, healthcheck `/tmp/ready`, `.env.example`) đã xong — chờ bấm merge vào `main`.
 - [ ] **Merge #1 (`PR #3` TV1):** Isolation Forest + `HybridScorer` đã pass review — chờ merge sau PR #4 và hoàn thiện Producer `--mode` + `images/hybrid_comparison.png`.
 - [ ] **Merge #2 (TV2):** Spark Hybrid Consumer + Heartbeat + `AlertNotifier` Telegram/Discord đã merge vào `main`.
-- [x] Chặng 4 & 5.1 (`PR #5` phần TV3): Shadow Twin Compose (`consumer-hybrid-v3`), `seed_mock_mongo.py`, Hybrid Dashboard + Plotly (`test_dashboard.py` PASS), `fallback-rule-worker` (`test_fallback_worker.py` PASS), `README.md` đã hoàn tất trên nhánh `feat/docker-stage-4-5`.
-- [ ] **Merge #3 (`PR #5`) & Demo:** Rebase `feat/docker-stage-4-5` lên `main`, đồng bộ `seed_mock_mongo.py`, vượt qua đủ 3 bài test Demo Checklist, bổ sung ảnh demo vào `README.md` và merge vào `main`.
+- [x] Chặng 4 & 5.1 (`PR #5` phần TV3): Shadow Twin Compose (`consumer-hybrid-v3`), `seed_mock_mongo.py` (`SUSPICIOUS_ZERODAY`), Hybrid Dashboard + Plotly (`test_dashboard.py` PASS), `fallback-rule-worker` (`test_fallback_worker.py` PASS), `README.md` và các mục Must fix (#1–4) & Should fix (#5–9) PR #5 đã hoàn tất trên nhánh `feat/docker-stage-4-5`.
+- [ ] **Merge #3 (`PR #5`) & Demo:** Rebase `feat/docker-stage-4-5` lên `main`, vượt qua đủ 3 bài test Demo Checklist, bổ sung ảnh demo vào `README.md` và merge vào `main`.

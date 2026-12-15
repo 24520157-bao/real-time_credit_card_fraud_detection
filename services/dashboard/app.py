@@ -109,8 +109,11 @@ def evaluate_system_status(
         if last_seen is not None:
             hybrid_age = max(0.0, now - last_seen)
 
-    if isinstance(fallback_hb, dict) and (
-        fallback_hb.get("degraded_mode") is True or fallback_hb.get("mode") == "DEGRADED_MODE"
+    fb_last_seen = _finite_float(fallback_hb.get("last_seen")) if isinstance(fallback_hb, dict) else None
+    if (
+        fb_last_seen is not None
+        and (now - fb_last_seen) <= timeout_sec
+        and (fallback_hb.get("degraded_mode") is True or fallback_hb.get("mode") == "DEGRADED_MODE")
     ):
         return {
             "is_degraded": True,
@@ -228,8 +231,22 @@ def build_kpi_pipeline(run_id: str, model_version: str, risk_tier: str = "Tất 
                         }
                     }
                 },
-                {"$sort": {"_prio": 1, "processed_at": -1}},
-                {"$group": {"_id": "$transaction_id", "doc": {"$first": "$$ROOT"}}},
+                {
+                    "$group": {
+                        "_id": "$transaction_id",
+                        "doc": {
+                            "$top": {
+                                "sortBy": {"_prio": 1, "processed_at": -1},
+                                "output": {
+                                    "_tier": "$_tier",
+                                    "actual_class": "$actual_class",
+                                    "latency_ms": "$latency_ms",
+                                    "Amount": "$Amount",
+                                },
+                            }
+                        },
+                    }
+                },
                 {"$replaceRoot": {"newRoot": "$doc"}},
             ]
         )
@@ -323,13 +340,14 @@ def get_collections():
     uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017")
     db_name = os.getenv("MONGO_DB_NAME", "fraud_detection_db")
     tx_name = os.getenv("MONGO_COLLECTION_NAME", "transactions_log")
-    hb_name = os.getenv("MONGO_HEARTBEAT_COLLECTION", "service_heartbeats")
+    hb_name = os.getenv("HEARTBEAT_COLLECTION_NAME", "service_heartbeats")
     client = MongoClient(uri, serverSelectionTimeoutMS=5000, **mongo_client_kwargs(uri))
     db = client[db_name]
     tx_col = db[tx_name]
     hb_col = db[hb_name]
     try:
         tx_col.create_index([("processed_at", -1)])
+        tx_col.create_index([("model_version", 1), ("processed_at", -1)])
         tx_col.create_index([("run_id", 1), ("model_version", 1), ("processed_at", -1)])
     except PyMongoError as exc:
         print(f"[dashboard] Index creation skipped: {exc}", file=sys.stderr)
@@ -514,22 +532,24 @@ def main():
             st.error(f"Lỗi truy vấn MongoDB: {exc}")
             return
 
-        if not agg:
-            st.info("⏳ Đang chờ dữ liệu giao dịch từ luồng Kafka & Spark Streaming (hoặc chạy `seed_mock_mongo.py`)...")
-            return
-
-        m = compute_metrics(agg[0])
-        c = st.columns(6)
-        c[0].metric("Tổng GD đã quét", f"{m['total']:,}")
-        c[1].metric("🚨 HIGH", f"{m['high_count']:,}")
-        c[2].metric("🟠 ZERO-DAY", f"{m['zeroday_count']:,}")
-        c[3].metric("💰 Tổng tiền rủi ro", f"${m['flagged_amount']:,.2f}")
-        c[4].metric("⚡ Độ trễ TB", f"{m['avg_latency']:.0f} ms")
-        c[5].metric("🎯 Precision / Recall", f"{m['precision']:.1f}% / {m['recall']:.1f}%")
-        st.caption(
-            "Lưu ý: KPI ưu tiên `hybrid_v3 > fallback_rules > rf_v2` khi chọn `Tất cả` để tránh cộng đúp; "
-            "Precision/Recall tính cả `HIGH` và `MEDIUM_ZERODAY`."
-        )
+        m = compute_metrics(agg[0]) if agg else None
+        if m is not None:
+            c = st.columns(6)
+            c[0].metric("Tổng GD đã quét", f"{m['total']:,}")
+            c[1].metric("🚨 HIGH", f"{m['high_count']:,}")
+            c[2].metric("🟠 ZERO-DAY", f"{m['zeroday_count']:,}")
+            c[3].metric("💰 Tổng tiền rủi ro", f"${m['flagged_amount']:,.2f}")
+            c[4].metric("⚡ Độ trễ TB", f"{m['avg_latency']:.0f} ms")
+            c[5].metric("🎯 Precision / Recall", f"{m['precision']:.1f}% / {m['recall']:.1f}%")
+            st.caption(
+                "Lưu ý: KPI ưu tiên `hybrid_v3 > fallback_rules > rf_v2` khi chọn `Tất cả` để tránh cộng đúp; "
+                "Precision/Recall tính cả `HIGH` và `MEDIUM_ZERODAY`."
+            )
+        else:
+            st.info(
+                "⏳ Không có bản ghi khớp bộ lọc `model_version` / `risk_tier` hiện tại "
+                "(hoặc đang chờ dữ liệu từ Kafka / `seed_mock_mongo.py`)."
+            )
         st.divider()
 
         try:
@@ -539,6 +559,9 @@ def main():
             st.divider()
         except PyMongoError as exc:
             st.error(f"Lỗi tải Shadow Twin / Scatter: {exc}")
+
+        if m is None:
+            return
 
         recent = prepare_display_df(recent_docs)
         if recent.empty:

@@ -41,7 +41,7 @@ def _make_doc(
         "anomaly_score": round(anomaly_score, 4) if anomaly_score is not None else None,
         "is_anomaly": is_anomaly,
         "risk_tier": risk_tier,
-        "status": "FRAUD" if prediction == 1 else "LEGIT",
+        "status": "FRAUD" if risk_tier == "HIGH" else ("SUSPICIOUS_ZERODAY" if risk_tier == "MEDIUM_ZERODAY" else "LEGIT"),
         "recommended_action": recommended_action,
         "alert_queued": alert_queued,
         "degraded_mode": degraded_mode,
@@ -197,7 +197,7 @@ def main():
     uri = os.getenv("MONGO_URI", "mongodb://mongodb:27017")
     db_name = os.getenv("MONGO_DB_NAME", "fraud_detection_db")
     col_name = os.getenv("MONGO_COLLECTION_NAME", "transactions_log")
-    hb_name = os.getenv("MONGO_HEARTBEAT_COLLECTION", "service_heartbeats")
+    hb_name = os.getenv("HEARTBEAT_COLLECTION_NAME", "service_heartbeats")
 
     client = MongoClient(uri, serverSelectionTimeoutMS=5000, **mongo_client_kwargs(uri))
     try:
