@@ -27,6 +27,6 @@ RUN python -c "import glob, os, shutil, pyspark; \
     [shutil.copy2(j, dst) for j in jars]; \
     shutil.rmtree('/tmp/ivy2')"
 
-COPY services/consumer/app.py services/consumer/test_consumer.py ./
+COPY services/consumer/*.py ./
 
 CMD ["python", "app.py"]

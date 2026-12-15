@@ -11,8 +11,8 @@ WORKDIR /app
 COPY services/producer/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 5. Copy code Python vào /app
-COPY services/producer/app.py services/producer/test_producer.py ./
+# 5. Copy code Python vào /app (bao gồm app.py, zeroday.py, test_producer.py)
+COPY services/producer/*.py ./
 
 # 6. Lệnh mặc định khi container khởi chạy
 CMD ["python", "app.py"]
