@@ -1,7 +1,7 @@
 """Unit, worker-integration, and optional live-delivery tests for AlertNotifier."""
 
+import contextlib
 import io
-import logging
 import os
 import sys
 from pathlib import Path
@@ -60,7 +60,6 @@ def test_skip_when_disabled():
             discord_webhook_url="https://discord.test/wh",
         )
         assert disabled.deliver_batch([_make_alert("TXN-1")]) == "skipped"
-        assert disabled.notify_batch([_make_alert("TXN-1")]) is False
 
         no_medium = AlertNotifier(
             enabled=True,
@@ -74,7 +73,6 @@ def test_skip_when_disabled():
             _make_alert("TXN-4", risk_tier="MEDIUM_ZERODAY", fraud_score=0.12, anomaly_score=0.85),
         ]
         assert no_medium.deliver_batch(low_and_med) == "skipped"
-        assert no_medium.notify_batch(low_and_med) is False
         assert mock_post.call_count == 0
 
 
@@ -86,19 +84,19 @@ def test_single_high_medium_zeroday_and_degraded_formats():
             telegram_chat_id="123",
             discord_webhook_url="https://discord.test/wh",
         )
-        assert notifier.notify_batch([
+        assert notifier.deliver_batch([
             _make_alert("TXN-H1", risk_tier="HIGH", amount=2450.5, fraud_score=0.873, recommended_action="BLOCK_CARD", latency_ms=125.0)
-        ]) is True
+        ]) == "sent"
         tg_text = mock_post.call_args_list[0].kwargs["json"]["text"]
         dc_embed = mock_post.call_args_list[1].kwargs["json"]["embeds"][0]
         assert "[HIGH]" in tg_text and "TXN-H1" in tg_text and "$2,450.50" in tg_text and "BLOCK_CARD" in tg_text
-        assert "125 ms" in tg_text
+        assert "Fraud Score (RF): 0.873" in tg_text and "125 ms" in tg_text
         assert dc_embed["color"] == 0xE74C3C
 
         mock_post.reset_mock()
-        assert notifier.notify_batch([
+        assert notifier.deliver_batch([
             _make_alert("TXN-M1", risk_tier="MEDIUM", amount=320.0, fraud_score=0.52)
-        ]) is True
+        ]) == "sent"
         tg_med = mock_post.call_args_list[0].kwargs["json"]["text"]
         dc_med = mock_post.call_args_list[1].kwargs["json"]["embeds"][0]
         assert "[MEDIUM]" in tg_med and "SEND_OTP" in tg_med and "Anomaly Score" not in tg_med
@@ -115,9 +113,10 @@ def test_single_high_medium_zeroday_and_degraded_formats():
             recommended_action="SEND_OTP",
             degraded_mode=True,
         )
-        assert notifier.notify_batch([zd]) is True
+        assert notifier.deliver_batch([zd]) == "sent"
         tg_zd = mock_post.call_args_list[0].kwargs["json"]["text"]
-        assert "[DEGRADED_MODE]" in tg_zd and "ZERO-DAY" in tg_zd and "Anomaly Score (IF): 0.820" in tg_zd
+        assert "[DEGRADED_MODE]" in tg_zd and "ZERO-DAY" in tg_zd
+        assert "Rule Score (Fallback): 0.150" in tg_zd and "Anomaly Score (IF): 0.820" in tg_zd
 
 
 def test_batch_aggregation_message():
@@ -129,8 +128,8 @@ def test_batch_aggregation_message():
     expected_total = sum(a["amount"] for a in alerts)
 
     with patch("notifier.requests.post", return_value=_resp()) as mock_post:
-        notifier = AlertNotifier(telegram_token="tok", telegram_chat_id="123")
-        assert notifier.notify_batch(alerts) is True
+        notifier = AlertNotifier(cooldown_sec=0, telegram_token="tok", telegram_chat_id="123")
+        assert notifier.deliver_batch(alerts) == "sent"
         assert mock_post.call_count == 1
 
         text = mock_post.call_args.kwargs["json"]["text"]
@@ -145,16 +144,37 @@ def test_batch_aggregation_message():
         assert "TXN-H7" in ranked_lines[0] and "[DEGRADED]" in ranked_lines[0]
         assert all("[HIGH]" in ln for ln in ranked_lines)
 
+        # Pure zero-day batch ranks by anomaly_score first (not RF fraud_score)
+        zd_batch = [
+            _make_alert("TXN-ZD-WEAK", risk_tier="MEDIUM_ZERODAY", fraud_score=0.28, anomaly_score=0.61),
+            _make_alert("TXN-ZD-TOP", risk_tier="MEDIUM_ZERODAY", fraud_score=0.03, anomaly_score=0.95),
+            *[_make_alert(f"TXN-ZD-M{i}", risk_tier="MEDIUM_ZERODAY", fraud_score=0.20, anomaly_score=0.70 + i * 0.02) for i in range(4)],
+        ]
+        assert notifier.deliver_batch(zd_batch) == "sent"
+        zd_text = mock_post.call_args.kwargs["json"]["text"]
+        zd_lines = [ln for ln in zd_text.splitlines() if ln.startswith(("1. ", "2. ", "3. ", "4. ", "5. "))]
+        assert len(zd_lines) == 5
+        assert "TXN-ZD-TOP" in zd_lines[0]
+        assert "TXN-ZD-WEAK" not in zd_text
+
 
 def test_cooldown_blocks_spam():
+    buf = io.StringIO()
     with (
         patch("notifier.requests.post", return_value=_resp()) as mock_post,
-        patch("notifier.time.monotonic", side_effect=[0.0, 0.5, 11.0]),
+        patch("notifier.time.monotonic", side_effect=[5.0, 10.5, 16.0, 16.2]),
+        contextlib.redirect_stdout(buf),
     ):
         notifier = AlertNotifier(cooldown_sec=10, telegram_token="tok", telegram_chat_id="123")
+        # 1st send records _last_sent_ts=5.0 after HTTP completes
         assert notifier.deliver_batch([_make_alert("TXN-1")]) == "sent"
+        assert notifier._last_sent_ts == 5.0
+        # 5.5s later -> still inside 10s cooldown, prints log to stdout
         assert notifier.deliver_batch([_make_alert("TXN-2")]) == "skipped"
+        assert "Alert skipped due to cooldown" in buf.getvalue()
+        # 11s after 1st send -> allowed, updates _last_sent_ts after HTTP
         assert notifier.deliver_batch([_make_alert("TXN-3")]) == "sent"
+        assert notifier._last_sent_ts == 16.2
         assert mock_post.call_count == 2
 
 
@@ -165,20 +185,17 @@ def test_fault_tolerance_and_no_secret_leak():
         return _resp(ok=True, status_code=204)
 
     buf = io.StringIO()
-    handler = logging.StreamHandler(buf)
-    notifier_logger = logging.getLogger("notifier")
-    notifier_logger.addHandler(handler)
-    try:
-        with patch("notifier.requests.post", side_effect=_telegram_fails_discord_ok):
-            notifier = AlertNotifier(
-                telegram_token="SECRET_TOKEN",
-                telegram_chat_id="123",
-                discord_webhook_url="https://discord.test/wh",
-            )
-            assert notifier.deliver_batch([_make_alert("TXN-1")]) == "sent"
-    finally:
-        notifier_logger.removeHandler(handler)
-    assert "SECRET_TOKEN" not in buf.getvalue()
+    with (
+        patch("notifier.requests.post", side_effect=_telegram_fails_discord_ok),
+        contextlib.redirect_stdout(buf),
+    ):
+        notifier = AlertNotifier(
+            telegram_token="SECRET_TOKEN",
+            telegram_chat_id="123",
+            discord_webhook_url="https://discord.test/wh",
+        )
+        assert notifier.deliver_batch([_make_alert("TXN-1")]) == "sent"
+    assert "SECRET_TOKEN" not in buf.getvalue() and "ConnectionError" in buf.getvalue()
 
     with patch("notifier.requests.post", return_value=_resp(ok=False, status_code=429)):
         rate_limited = AlertNotifier(
@@ -187,7 +204,6 @@ def test_fault_tolerance_and_no_secret_leak():
             discord_webhook_url="https://discord.test/wh",
         )
         assert rate_limited.deliver_batch([_make_alert("TXN-2")]) == "failed"
-        assert rate_limited.notify_batch([_make_alert("TXN-3")]) is False
         assert rate_limited._last_sent_ts is None
 
 
@@ -282,8 +298,8 @@ def test_live_send():
         degraded_mode=True,
         latency_ms=285.0,
     )
-    assert notifier.notify_batch([high_alert]) is True
-    assert notifier.notify_batch([zd_degraded]) is True
+    assert notifier.deliver_batch([high_alert]) == "sent"
+    assert notifier.deliver_batch([zd_degraded]) == "sent"
 
 
 if __name__ == "__main__":
