@@ -16,6 +16,9 @@ ALLOWED_FIELDS = (
     "risk_level",
     "model_version",
     "event_timestamp",
+    "anomaly_score",
+    "risk_tier",
+    "recommended_action",
 )
 READY_FILE = "/tmp/ready"
 
@@ -38,7 +41,7 @@ def _safe_str(val) -> str | None:
 
 
 def parse_alert(raw: bytes | None) -> dict | None:
-    """Airlock trust-boundary sanitizer: validate payload and keep only the 7 safe fields."""
+    """Airlock trust-boundary sanitizer: validate payload and keep only the 10 safe fields (7 core rf_v2 + 3 optional hybrid_v3)."""
     if raw is None:
         return None
     try:
@@ -65,6 +68,9 @@ def parse_alert(raw: bytes | None) -> dict | None:
         "risk_level": _safe_str(data.get("risk_level")) or "MEDIUM",
         "model_version": _safe_str(data.get("model_version")) or "unknown",
         "event_timestamp": _finite_num(data.get("event_timestamp")),
+        "anomaly_score": _finite_num(data.get("anomaly_score")),
+        "risk_tier": _safe_str(data.get("risk_tier")),
+        "recommended_action": _safe_str(data.get("recommended_action")),
     }
 
 
@@ -81,10 +87,16 @@ def send_alerts(alerts: list[dict]) -> bool:
     chỉ trả False (hoặc raise) khi gặp lỗi tạm thời cần retry."""
     # TODO(TEAM-ALERT): Thay stub này bằng AlertNotifier.notify_batch(alerts) (Telegram/Discord + cooldown).
     for alert in alerts:
+        tier = alert["risk_tier"] or alert["risk_level"]
+        extra = ""
+        if alert["recommended_action"]:
+            extra += f" action={alert['recommended_action']}"
+        if alert["anomaly_score"] is not None:
+            extra += f" anomaly={alert['anomaly_score']:.4f}"
         print(
-            f"[alert-worker][{alert['risk_level']}][{alert['model_version']}] "
+            f"[alert-worker][{tier}][{alert['model_version']}] "
             f"tx={alert['transaction_id']} run={alert['run_id']} "
-            f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}",
+            f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}{extra}",
             flush=True,
         )
     return True

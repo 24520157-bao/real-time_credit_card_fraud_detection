@@ -15,7 +15,7 @@
 | :---: | :--- | :---: | :--- |
 | **Chặng 1** | Hạ tầng nền (`kafka` KRaft + `mongodb`) & khung mạng **Airlock** | ✅ Hoàn thành | Cả 2 container lên `healthy`; test thông mạch Kafka/MongoDB xong; xác nhận `fraud_internal` chặn Internet (`Network is unreachable`). |
 | **Chặng 2** | Đóng gói 3 ứng dụng Python từ 4 Notebook (`producer`, `dashboard`, `consumer-rf-v2`) | ✅ Hoàn thành (3/3) | Đã xong `producer` (2.1), `dashboard` tại `http://localhost:8501` (2.2) và `consumer-rf-v2` Spark 4.0.5 (2.3) xử lý 100/100 giao dịch end-to-end. |
-| **Chặng 3** | **Hướng 1 (Airlock hoàn chỉnh)** + khung `alert-worker` | ✅ Hoàn thành | Đã dựng `alert-worker` nối 2 mạng đọc `fraud_alerts` (lọc cứng 7 trường, không `V1..V28`), `test_alert_worker.py` PASS, `LAG=0` và kiểm chứng Airlock 2 chiều thành công. |
+| **Chặng 3** | **Hướng 1 (Airlock hoàn chỉnh)** + khung `alert-worker` | ✅ Hoàn thành | Đã dựng `alert-worker` nối 2 mạng đọc `fraud_alerts` (lọc cứng 10 trường an toàn: 7 trường `rf_v2` + 3 trường `hybrid_v3`, không `V1..V28`), `test_alert_worker.py` PASS, `LAG=0` và kiểm chứng Airlock 2 chiều thành công. |
 | **Chặng 4** | **Hướng 2 (Shadow Twin Deployment)** | ⏳ Chưa làm *(Tiếp theo)* | Chạy song song `consumer-rf-v2` và `consumer-hybrid-v3` từ 1 image Spark với `cpus`/`mem_limit` ngang nhau + Dashboard đối chiếu 2 model. |
 | **Chặng 5** | **Hướng 3 (Chaos + Circuit Breaker)** & Diễn tập Demo | ⏳ Chưa làm | Tạo `fallback-rule-worker` giám sát heartbeat (`DEGRADED_MODE`) + chạy đủ 3 bài test Checklist mục 6 (`docker stop/start`). |
 
@@ -35,11 +35,11 @@
 
 ### Chặng 3 — Hướng 1: Airlock hoàn chỉnh + Khung `alert-worker` (`✅ Hoàn thành`)
 - [x] Test chứng minh kết nối ra Internet từ bên trong `consumer-rf-v2` và `mongodb` đều thất bại (bị chặn bởi `internal: true`).
-- [x] Dựng `services/alert_worker/{app.py, Dockerfile, requirements.txt, test_alert_worker.py}` nối 2 mạng `fraud_internal` + `fraud_external`, chỉ đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn (loại bỏ mọi `V1..V28`/trường lạ), chống trùng theo `(transaction_id, model_version)`, commit offset thủ công sau khi `send_alerts(alerts)` thành công và đặt sẵn `# TODO(TEAM-ALERT)` chờ ghép Telegram/Discord webhook. Kiểm chứng: `ie212-alert-worker` `healthy`, `test_alert_worker.py` PASS, xử lý sạch 13 cảnh báo tồn + 13 cảnh báo mới end-to-end (`LAG=0`), và kiểm chứng Airlock 2 chiều (`consumer-rf-v2` bị chặn `1.1.1.1:443`, `alert-worker` ra ngoài `EXTERNAL_OK`).
+- [x] Dựng `services/alert_worker/{app.py, Dockerfile, requirements.txt, test_alert_worker.py}` nối 2 mạng `fraud_internal` + `fraud_external`, chỉ đọc topic `fraud_alerts`, lọc cứng 10 trường an toàn (7 trường cơ bản + 3 trường tùy chọn cho `hybrid_v3`: `anomaly_score`, `risk_tier`, `recommended_action`; loại bỏ mọi `V1..V28`/trường lạ), chống trùng theo `(transaction_id, model_version)`, commit offset thủ công sau khi `send_alerts(alerts)` thành công và đặt sẵn `# TODO(TEAM-ALERT)` chờ ghép Telegram/Discord webhook. Kiểm chứng: `ie212-alert-worker` `healthy`, `test_alert_worker.py` PASS, xử lý sạch 13 cảnh báo tồn + 13 cảnh báo mới end-to-end (`LAG=0`), và kiểm chứng Airlock 2 chiều (`consumer-rf-v2` bị chặn `1.1.1.1:443`, `alert-worker` ra ngoài `EXTERNAL_OK`).
 
 ### Chặng 4 — Hướng 2: Shadow Twin Deployment (`⏳ Chưa làm — *Bước tiếp theo*`)
-- [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách volume checkpoint (`CHECKPOINT_DIR`) — chạy bản chờ (stub) trước rồi thay model thật của `TEAM-HYBRID`.
-- [ ] Nâng cấp `dashboard` hiển thị song song số ca bắt được, Precision/Recall và độ trễ trung bình giữa `rf_v2` và `hybrid_v3`.
+- [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách volume checkpoint (`CHECKPOINT_DIR`); ghim đúng phiên bản `scikit-learn`/`joblib`/`numpy` từ TV1 vào `services/consumer/requirements.txt` để nạp `models/isolation_forest.joblib` + `src/common/hybrid_scorer.py`, và TV2 ghép `HybridScorer` vào `services/consumer/app.py` (khi `MODEL_VERSION=hybrid_v3`), giữ nguyên các trường hiện có của `rf_v2`.
+- [ ] Nâng cấp `dashboard` hiển thị đối chiếu song song `rf_v2` vs `hybrid_v3` (số ca bắt được, Precision/Recall, độ trễ TB), bổ sung KPI 3 tầng (`risk_tier`: `HIGH` / `MEDIUM_ZERODAY` / `LOW`), cột hành động đề xuất (`recommended_action`: `BLOCK_CARD` / `SEND_OTP` / `ALLOW`), biểu đồ Scatter `fraud_score` vs `anomaly_score` và tách nhóm `is_synthetic_zeroday`.
 
 ### Chặng 5 — Hướng 3: Chaos Engineering + Circuit Breaker & Diễn tập Demo (`⏳ Chưa làm`)
 - [ ] Dựng `fallback-rule-worker` (Python gọn nhẹ) theo dõi heartbeat của `consumer-hybrid-v3`; khi ML sập thì tự chuyển sang luật rủi ro dự phòng và bật cờ `DEGRADED_MODE` trên Dashboard.
@@ -62,27 +62,27 @@
 
 ---
 
-## 4. Ghi chú Phối hợp Nhóm (`TODO(TEAM-...)`) — Làm gọn, Không giao kèo cứng
+## 4. Ghi chú Phối hợp Nhóm (`TODO(TEAM-...)`) — Hợp đồng Ghép code Thống nhất
 
-Không cần ép giao kèo tên file/thư mục hay bắt 2 thành viên khác sửa code theo mẫu trước — mình tự bọc container, gắn sẵn `# TODO(TEAM-...)`, rồi lúc nhận code/model thì tự đổi đường dẫn hoặc nhét hàm vào đúng chỗ:
+Cả nhóm chạy thống nhất theo cụm Docker `services/` trên `main` (Kafka KRaft + MongoDB local + Airlock + Shadow Twin), **bỏ** `src/common/config.py` và Aiven/Atlas. Các điểm móc ghép đều gắn `# TODO(TEAM-...)`:
 
 ```powershell
 Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
 ```
 
-### Quy ước gọn cho từng phần ghép
+### Phân công & Schema đã chốt cho từng phần ghép
 
-1. **`TEAM-ALERT` (Telegram / Discord chống spam) — không cần giao kèo trước:**
-   - Ở Chặng 3, đã dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn và gọi hàm stub theo batch `send_alerts(alerts)` có gắn `# TODO(TEAM-ALERT)`. Khi bạn đó gửi code, chỉ cần ghép `AlertNotifier.notify_batch(alerts)` (hỗ trợ Top 5 + cooldown) vào đúng hàm đó.
-   - Reference payload nội bộ trên `fraud_alerts` (7 trường an toàn, **không có `V1..V28`**): `transaction_id`, `run_id`, `amount`, `fraud_score`, `risk_level`, `model_version`, `event_timestamp`.
+1. **`TEAM-ALERT` (TV2 — `services/alert_worker/`):**
+   - `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts`, lọc cứng **10 trường an toàn** (7 trường `rf_v2`: `transaction_id`, `run_id`, `amount`, `fraud_score`, `risk_level`, `model_version`, `event_timestamp` + 3 trường bổ sung `hybrid_v3`: `anomaly_score`, `risk_tier`, `recommended_action`, **tuyệt đối không có `V1..V28`**), và gọi hàm stub theo batch `send_alerts(alerts)` có gắn `# TODO(TEAM-ALERT)`.
+   - Khi TV2 rebase lên `main`, chỉ cần ghép `AlertNotifier.notify_batch(alerts)` (Telegram/Discord + gom batch Top 5 + cooldown) để phân biệt tin nhắn `HIGH` (Khóa thẻ) vs `MEDIUM_ZERODAY` (Gửi OTP).
 
-2. **`TEAM-HYBRID` (Mô hình Hybrid RF + Isolation Forest) — chỉ cần hỏi trước 1 câu:**
-   - Không cần giao kèo tên thư mục hay schema MongoDB (container của mình tự đọc model rồi upsert theo khóa ghép `("transaction_id", "model_version")`).
-   - **Chỉ hỏi trước 1 điều** (vì sửa đường dẫn không cứu được lệch thư viện): model xuất bằng `PySpark 4.0.5` hay `scikit-learn`/`joblib` (Python mấy), và đầu vào dùng đúng `V1..V28, Amount` trong `creditcard.csv` đúng không?
+2. **`TEAM-HYBRID` (TV1 Bảo train/Producer + TV2 ghép Consumer):**
+   - **TV1:** Train `models/isolation_forest.joblib` trên Python 3.11 + cập nhật `models/threshold.json`; viết `src/common/hybrid_scorer.py` + `src/training/evaluate_hybrid.py` và gửi TV3 đúng phiên bản `scikit-learn`/`joblib`/`numpy` để ghim vào `services/consumer/requirements.txt` ở Chặng 4; nâng cấp `services/producer/app.py` thêm mode `demo` (trộn Zero-day) và `zeroday`.
+   - **TV2:** Không viết lại `src/streaming/consumer.py`; ghép `HybridScorer` của TV1 vào `services/consumer/app.py` (khi `MODEL_VERSION=hybrid_v3`).
 
-3. **Schema nội bộ MongoDB (`fraud_detection_db.transactions_log`):**
-   - Đã tạo **Unique Compound Index** trên `("transaction_id", "model_version")` (`rf_v2`, `hybrid_v3`, `fallback_rules` ghi song song không đè nhau).
-   - Các trường đang ghi: `transaction_id`, `run_id`, `model_version`, `Time`, `Amount`, `actual_class`, `prediction`, `fraud_score`, `risk_level`, `status`, `degraded_mode`, `event_timestamp`, `processed_at`, `latency_ms`.
+3. **Schema MongoDB (`fraud_detection_db.transactions_log`):**
+   - Giữ nguyên **Unique Compound Index** trên `("transaction_id", "model_version")` (`rf_v2`, `hybrid_v3`, `fallback_rules` ghi song song không đè nhau) và toàn bộ 14 trường hiện có của `rf_v2`: `transaction_id`, `run_id`, `model_version`, `Time`, `Amount`, `actual_class`, `prediction`, `fraud_score`, `risk_level`, `status`, `degraded_mode`, `event_timestamp`, `processed_at`, `latency_ms`.
+   - **5 trường bổ sung cho `hybrid_v3`:** `anomaly_score` (`float`), `is_anomaly` (`bool`), `risk_tier` (`"HIGH"` / `"MEDIUM_ZERODAY"` / `"LOW"`), `recommended_action` (`"BLOCK_CARD"` / `"SEND_OTP"` / `"ALLOW"`), `is_synthetic_zeroday` (`bool`).
 
 ---
 

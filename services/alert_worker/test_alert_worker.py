@@ -5,7 +5,7 @@ from kafka.structs import OffsetAndMetadata
 
 from app import ALLOWED_FIELDS, mark_seen, parse_alert, send_alerts
 
-# 1. Strips V1..V28 and arbitrary extra fields, keeping exact 7 ALLOWED_FIELDS
+# 1. Strips V1..V28 and arbitrary extra fields, keeping exact 10 ALLOWED_FIELDS (rf_v2 defaults optional fields to None)
 dirty = json.dumps(
     {
         "transaction_id": "TX-1",
@@ -25,6 +25,7 @@ parsed = parse_alert(dirty)
 assert parsed is not None
 assert tuple(parsed.keys()) == ALLOWED_FIELDS
 assert not any(k.startswith("V") for k in parsed)
+assert parsed["anomaly_score"] is None and parsed["risk_tier"] is None and parsed["recommended_action"] is None
 
 # 2. Rejects None, malformed bytes/JSON, non-dict JSON, blank/nested transaction_id, and NaN/Inf/bool
 assert parse_alert(None) is None
@@ -49,6 +50,9 @@ assert partial == {
     "risk_level": "MEDIUM",
     "model_version": "unknown",
     "event_timestamp": None,
+    "anomaly_score": None,
+    "risk_tier": None,
+    "recommended_action": None,
 }
 
 nested_meta = parse_alert(
@@ -66,7 +70,55 @@ nested_meta = parse_alert(
 assert nested_meta is not None
 assert nested_meta["run_id"] == "unknown" and nested_meta["risk_level"] == "MEDIUM" and nested_meta["model_version"] == "unknown"
 
-# 4. Dedup distinguishes model_version and evicts oldest beyond max_size while keeping refreshed keys
+# 4. Supports 10-field hybrid_v3 payload while sanitizing invalid/nested optional hybrid fields and stripping V1..V28
+hybrid_parsed = parse_alert(
+    json.dumps(
+        {
+            "transaction_id": "TX-HYB-1",
+            "run_id": "demo-zd",
+            "amount": 350.0,
+            "fraud_score": 0.21,
+            "risk_level": "MEDIUM",
+            "model_version": "hybrid_v3",
+            "event_timestamp": 1700000001.0,
+            "anomaly_score": 0.82,
+            "risk_tier": "MEDIUM_ZERODAY",
+            "recommended_action": "SEND_OTP",
+            "V14": -5.1,
+            "extra": "x",
+        }
+    ).encode("utf-8")
+)
+assert hybrid_parsed is not None
+assert tuple(hybrid_parsed.keys()) == ALLOWED_FIELDS
+assert hybrid_parsed["anomaly_score"] == 0.82
+assert hybrid_parsed["risk_tier"] == "MEDIUM_ZERODAY"
+assert hybrid_parsed["recommended_action"] == "SEND_OTP"
+assert "V14" not in hybrid_parsed and "extra" not in hybrid_parsed
+
+bad_hybrid_bool = parse_alert(
+    json.dumps(
+        {
+            "transaction_id": "TX-HYB-2",
+            "amount": 50.0,
+            "fraud_score": 0.3,
+            "anomaly_score": True,
+            "risk_tier": {"V1": 1},
+            "recommended_action": ["BLOCK_CARD"],
+        }
+    ).encode("utf-8")
+)
+assert bad_hybrid_bool is not None
+assert bad_hybrid_bool["anomaly_score"] is None
+assert bad_hybrid_bool["risk_tier"] is None
+assert bad_hybrid_bool["recommended_action"] is None
+
+bad_hybrid_nan = parse_alert(
+    b'{"transaction_id": "TX-HYB-3", "amount": 50.0, "fraud_score": 0.3, "anomaly_score": NaN}'
+)
+assert bad_hybrid_nan is not None and bad_hybrid_nan["anomaly_score"] is None
+
+# 5. Dedup distinguishes model_version and evicts oldest beyond max_size while keeping refreshed keys
 seen: OrderedDict = OrderedDict()
 mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)
 mark_seen(seen, ("TX-1", "hybrid_v3"), max_size=2)
@@ -75,9 +127,9 @@ mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)  # refresh ("TX-1", "rf_v2")
 mark_seen(seen, ("TX-2", "rf_v2"), max_size=2)  # should evict ("TX-1", "hybrid_v3")
 assert list(seen.keys()) == [("TX-1", "rf_v2"), ("TX-2", "rf_v2")]
 
-# 5. OffsetAndMetadata 3-arg signature (kafka-python 2.2+ compat) and batch stub send_alerts
+# 6. OffsetAndMetadata 3-arg signature (kafka-python 2.2+ compat) and batch stub send_alerts
 om = OffsetAndMetadata(1, "", -1)
 assert om.offset == 1 and om.leader_epoch == -1
-assert send_alerts([parsed]) is True
+assert send_alerts([parsed, hybrid_parsed]) is True
 
 print("test_alert_worker.py: ALL PASSED")
