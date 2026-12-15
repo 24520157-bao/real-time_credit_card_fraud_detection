@@ -91,9 +91,13 @@
 
 ### 4.1. MongoDB `fraud_detection_db.transactions_log`
 - **Unique Compound Index:** `("transaction_id", 1), ("model_version", 1)` (`unique=True`).
-- **19 trường chuẩn (`hybrid_v3`):** `transaction_id`, `run_id`, `model_version`, `Time`, `Amount`, `actual_class`, `is_synthetic_zeroday`, `prediction`, `fraud_score`, `anomaly_score`, `is_anomaly`, `risk_tier` (`HIGH` / `MEDIUM_ZERODAY` / `LOW`), `status` (`FRAUD` / `LEGIT`), `recommended_action` (`BLOCK_CARD` / `SEND_OTP` / `ALLOW`), `alert_queued`, `degraded_mode`, `event_timestamp`, `processed_at`, `latency_ms`.
+- **19 trường chuẩn (`hybrid_v3`):** `transaction_id`, `run_id`, `model_version`, `Time`, `Amount`, `actual_class`, `is_synthetic_zeroday`, `prediction`, `fraud_score`, `anomaly_score`, `is_anomaly`, `risk_tier` (`HIGH` / `MEDIUM_ZERODAY` / `LOW`), `status` (`FRAUD` / `SUSPICIOUS_ZERODAY` / `LEGIT`), `recommended_action` (`BLOCK_CARD` / `SEND_OTP` / `ALLOW`), `alert_queued`, `degraded_mode`, `event_timestamp`, `processed_at`, `latency_ms`.
+- **Quy tắc phân 3 tầng khớp `HybridScorer.classify()` (`services/consumer/hybrid_scorer.py` — TV1 PR #3):**
+  - `HIGH` (`fraud_score >= threshold`): `prediction=1`, `status="FRAUD"`, `recommended_action="BLOCK_CARD"`, `is_anomaly` theo điểm IF.
+  - `MEDIUM_ZERODAY` (`fraud_score < threshold` và `anomaly_score >= anomaly_threshold`): `prediction=0`, `is_anomaly=True`, `status="SUSPICIOUS_ZERODAY"`, `recommended_action="SEND_OTP"`.
+  - `LOW` (dưới cả 2 ngưỡng): `prediction=0`, `is_anomaly=False`, `status="LEGIT"`, `recommended_action="ALLOW"`.
 - **Tương thích ngược bắt buộc trên Dashboard:**
-  - `risk_tier` rỗng → `"HIGH"` nếu `status == "FRAUD"` hoặc `prediction == 1`, ngược lại `"LOW"`.
+  - Lọc/tô màu ưu tiên theo `risk_tier` (chấp nhận trực tiếp `status == "SUSPICIOUS_ZERODAY"` của TV1 → `"MEDIUM_ZERODAY"`). Khi gặp bản ghi cũ thiếu `risk_tier`: `"MEDIUM_ZERODAY"` nếu `status == "SUSPICIOUS_ZERODAY"`, `"HIGH"` nếu `status == "FRAUD"` hoặc `prediction == 1`, ngược lại `"LOW"`.
   - `anomaly_score` giữ `None` cho `rf_v2`/`fallback_rules`; Scatter chỉ vẽ bản ghi có `anomaly_score` không null (lọc `hybrid_v3`).
   - `recommended_action` rỗng → `"BLOCK_CARD"` (`HIGH`), `"SEND_OTP"` (`MEDIUM_ZERODAY`), `"ALLOW"` (`LOW`).
 
@@ -104,8 +108,9 @@
 ### 4.3. Kafka topic Airlock `fraud_alerts` (11 trường an toàn — KHÔNG `V1..V28`)
 `transaction_id`, `run_id`, `model_version`, `amount`, `fraud_score`, `anomaly_score`, `risk_tier` *(fallback `risk_level` cũ)*, `recommended_action`, `degraded_mode` (`bool`), `latency_ms`, `event_timestamp`.
 
-### 4.4. File `models/threshold.json`
-`threshold` (RF), `anomaly_threshold` (IF — Dashboard fallback mặc định `0.62` khi TV1 chưa merge), `model_version`, `features`.
+### 4.4. File `models/threshold.json` & Artifact của TV1 (PR #3)
+- **`models/threshold.json`:** `threshold` = `0.3093509162071882` (RF hiện tại trên `main`), `anomaly_threshold` = `0.6098302533064458` (IF trên PR #3 của TV1 — Dashboard giữ fallback mặc định `0.62` khi khóa chưa tồn tại), `model_version` = `"hybrid_v3"`, `features` = 29 đặc trưng `["V1", ..., "V28", "Amount"]` (bỏ `Time`, khớp `models/fraud_rf_v2`).
+- **`models/isolation_forest.joblib` (PR #3):** ~1.63 MB, huấn luyện bằng **`scikit-learn==1.9.1`** (yêu cầu Python ≥ 3.11, tương thích `python:3.11-slim-bookworm`) — TV2 cần ghim đúng phiên bản này (+ `joblib` khớp TV1) trong `services/consumer/requirements.txt`.
 
 ### 4.5. File `.env.example` (tạo ở gốc repo trong Merge #0)
 ```env
