@@ -12,6 +12,7 @@ volumes:
   kafka_data:
   mongo_data:
   spark_ckpt_rf_v2:
+  spark_ckpt_hybrid_v3:
 
 services:
   kafka:
@@ -65,6 +66,7 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+  # TODO(TEAM-TV1): Bổ sung CLI --mode (demo|zeroday|loadtest) và đọc CSV streaming trong services/producer/app.py (giữ trong mem_limit 384m).
   producer:
     build:
       context: .
@@ -100,10 +102,15 @@ services:
     depends_on:
       mongodb:
         condition: service_healthy
+    volumes:
+      - ./models:/app/models:ro
     environment:
       MONGO_URI: mongodb://mongodb:27017
       MONGO_DB_NAME: fraud_detection_db
       MONGO_COLLECTION_NAME: transactions_log
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
+      THRESHOLD_PATH: /app/models/threshold.json
+      HEARTBEAT_TIMEOUT_SEC: ${HEARTBEAT_TIMEOUT_SEC:-10}
       ALLOW_DB_RESET: ${ALLOW_DB_RESET:-false}
     mem_limit: 512m
     healthcheck:
@@ -114,6 +121,7 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  # TODO(TEAM-TV2): Đọc SCORING_MODE=rf_only, PUBLISH_ALERTS=false và HEARTBEAT_ENABLED=false trong services/consumer/app.py để chỉ lưu MongoDB làm baseline, không đẩy trùng fraud_alerts.
   consumer-rf-v2:
     build:
       context: .
@@ -128,20 +136,103 @@ services:
       mongodb:
         condition: service_healthy
     volumes:
-      - ./models/fraud_rf_v2:/app/model:ro
-      - ./models/threshold.json:/app/threshold.json:ro
+      - ./models:/app/models:ro
       - spark_ckpt_rf_v2:/app/checkpoint
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       INPUT_TOPIC: transactions_input
       ALERT_TOPIC: fraud_alerts
       MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: fraud_detection_db
+      MONGO_COLLECTION_NAME: transactions_log
+      MODEL_PATH: /app/models/fraud_rf_v2
+      THRESHOLD_PATH: /app/models/threshold.json
       MODEL_VERSION: rf_v2
+      SERVICE_NAME: consumer-rf-v2
+      SCORING_MODE: rf_only
+      PUBLISH_ALERTS: "false"
+      HEARTBEAT_ENABLED: "false"
       SPARK_DRIVER_MEMORY: 768m
     cpus: "1.5"
     mem_limit: 1280m
     restart: unless-stopped
 
+  # TODO(TEAM-TV1,TEAM-TV2): TV1 cung cấp models/isolation_forest.joblib + anomaly_threshold trong models/threshold.json + services/consumer/hybrid_scorer.py; TV2 đổi consumer/Dockerfile sang COPY *.py, nối SCORING_MODE=hybrid, PUBLISH_ALERTS=true và heartbeat service_heartbeats (_id=consumer-hybrid-v3, 3s/lần).
+  consumer-hybrid-v3:
+    build:
+      context: .
+      dockerfile: services/consumer/Dockerfile
+    image: ie212-spark-consumer:latest
+    container_name: ie212-consumer-hybrid-v3
+    networks:
+      - fraud_internal
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    volumes:
+      - ./models:/app/models:ro
+      - spark_ckpt_hybrid_v3:/app/checkpoint
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INPUT_TOPIC: transactions_input
+      ALERT_TOPIC: fraud_alerts
+      MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: fraud_detection_db
+      MONGO_COLLECTION_NAME: transactions_log
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
+      MODEL_PATH: /app/models/fraud_rf_v2
+      MODEL_IF_PATH: /app/models/isolation_forest.joblib
+      THRESHOLD_PATH: /app/models/threshold.json
+      MODEL_VERSION: hybrid_v3
+      SERVICE_NAME: consumer-hybrid-v3
+      SCORING_MODE: hybrid
+      PUBLISH_ALERTS: "true"
+      HEARTBEAT_ENABLED: "true"
+      HEARTBEAT_INTERVAL_SEC: "3"
+      SPARK_DRIVER_MEMORY: 768m
+    cpus: "1.5"
+    mem_limit: 1280m
+    restart: unless-stopped
+
+  fallback-rule-worker:
+    build:
+      context: .
+      dockerfile: services/fallback_worker/Dockerfile
+    image: ie212-fallback-worker:latest
+    container_name: ie212-fallback-rule-worker
+    networks:
+      - fraud_internal
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INPUT_TOPIC: transactions_input
+      ALERT_TOPIC: fraud_alerts
+      KAFKA_GROUP_ID: fallback-rule-worker-v1
+      MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: fraud_detection_db
+      MONGO_COLLECTION_NAME: transactions_log
+      HEARTBEAT_COLLECTION_NAME: service_heartbeats
+      WATCHED_SERVICE: consumer-hybrid-v3
+      SERVICE_NAME: fallback-rule-worker
+      MODEL_VERSION: fallback_rules
+      HEARTBEAT_TIMEOUT_SEC: ${HEARTBEAT_TIMEOUT_SEC:-10}
+      POLL_INTERVAL_SEC: "2"
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # TODO(TEAM-TV2): Thêm services/alert_worker/notifier.py (Telegram/Discord + cooldown) và gọi trong send_alerts() của services/alert_worker/app.py.
   alert-worker:
     build:
       context: .
