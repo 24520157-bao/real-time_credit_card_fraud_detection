@@ -103,9 +103,9 @@ def _plot_comparison(
     ax1.set_title("So sánh tỷ lệ phát hiện: RF thuần vs Hybrid", fontsize=12, fontweight="bold", pad=12)
     ax1.set_xticks(x)
     ax1.set_xticklabels(categories, fontsize=10.5)
-    ax1.set_ylim(0, 112)
+    ax1.set_ylim(0, 122)
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
-    ax1.legend(loc="upper right", frameon=True)
+    ax1.legend(loc="upper left", frameon=True)
 
     for bars in (bars_rf, bars_hyb):
         for bar in bars:
