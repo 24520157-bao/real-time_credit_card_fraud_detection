@@ -45,7 +45,6 @@ def _build_spark():
 def _score_rf(spark, rf_model, df: pd.DataFrame) -> np.ndarray:
     """Chạy Spark PipelineModel fraud_rf_v2 và trả về mảng fraud_score theo đúng thứ tự dòng."""
     from pyspark.ml.functions import vector_to_array
-    from pyspark.sql import functions as F
     from pyspark.sql.types import DoubleType, IntegerType, StructField, StructType
 
     cols = ["_row_idx"] + FEATURE_COLS
@@ -210,6 +209,9 @@ def evaluate(
 ) -> None:
     from pyspark.ml import PipelineModel
 
+    if n_zeroday <= 0:
+        raise ValueError(f"--n-zeroday must be > 0 (got {n_zeroday})")
+
     test_df = pd.read_csv(test_stream_path)
     scorer = HybridScorer(str(if_model_path), str(threshold_path))
 
@@ -217,6 +219,8 @@ def evaluate(
     normal_rows = test_df.loc[test_df["Class"] == 0, FEATURE_COLS + ["Time", "Class"]].to_dict(orient="records")
     zeroday_rows = generate_synthetic_zeroday(normal_rows, n=n_zeroday, seed=seed)
     zeroday_df = pd.DataFrame(zeroday_rows)
+    if zeroday_df.empty:
+        raise ValueError("Không sinh được mẫu Zero-day nào (tập test thiếu giao dịch Class == 0).")
 
     print(f"[Eval] test_stream.csv: {len(test_df):,} dòng (Fraud: {int((test_df['Class'] == 1).sum())})")
     print(f"[Eval] Synthetic Zero-day: {len(zeroday_df)} mẫu")

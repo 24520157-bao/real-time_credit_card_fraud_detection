@@ -20,10 +20,24 @@ MEDIAN_AMOUNT = 22.0
 
 
 def _finite(val, default: float = 0.0) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
-    f = float(val)
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
     return f if math.isfinite(f) else default
+
+
+def _is_normal_row(row: dict) -> bool:
+    raw = row.get("Class", 0)
+    if raw is None or isinstance(raw, bool):
+        return False
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(val) and int(val) == 0
 
 
 def generate_synthetic_zeroday(
@@ -36,7 +50,7 @@ def generate_synthetic_zeroday(
     - Mỗi bản ghi đầu ra có `Class = 1` và `is_synthetic_zeroday = True`.
     - Mọi giá trị số đều đảm bảo hữu hạn (không NaN/Infinity).
     """
-    candidates = [r for r in normal_rows if int(float(r.get("Class", 0))) == 0]
+    candidates = [r for r in normal_rows if _is_normal_row(r)]
     if not candidates or n <= 0:
         return []
 

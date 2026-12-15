@@ -101,12 +101,19 @@ def load_demo_rows(
     base_for_zd = legit_rows[:n_zeroday]
     normal_rows = legit_rows[n_zeroday : n_zeroday + n_legit]
 
+    if 0 < len(fraud_rows) < n_fraud:
+        fraud_rows.extend(dict(r) for r in rng.choices(fraud_rows, k=n_fraud - len(fraud_rows)))
+    if 0 < len(normal_rows) < n_legit:
+        normal_rows.extend(dict(r) for r in rng.choices(normal_rows, k=n_legit - len(normal_rows)))
+    elif not normal_rows and legit_rows and n_legit > 0:
+        normal_rows = [dict(r) for r in rng.choices(legit_rows, k=n_legit)]
+
     for r in fraud_rows:
         r["is_synthetic_zeroday"] = False
     for r in normal_rows:
         r["is_synthetic_zeroday"] = False
 
-    zd_rows = generate_synthetic_zeroday(base_for_zd, n=n_zeroday, seed=seed) if n_zeroday > 0 else []
+    zd_rows = generate_synthetic_zeroday(base_for_zd or legit_rows, n=n_zeroday, seed=seed) if n_zeroday > 0 else []
 
     picked = fraud_rows + normal_rows + zd_rows
     rng.shuffle(picked)
@@ -165,13 +172,51 @@ def compute_percentile(values: list[float], pct: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
 
 
-def _create_kafka_producer(bootstrap_servers: str):
+def resolve_loadtest_rates(
+    rates: list[str] | None,
+    delay: float | None = None,
+) -> list[tuple[str, float]]:
+    """Chuẩn hóa & validate danh sách tốc độ loadtest thành (label, interval_sec).
+
+    - Nếu truyền tường minh --delay mà không truyền --rates: quy đổi thành 1 mức 1/delay (hoặc max nếu delay <= 0).
+    - Chỉ chấp nhận 'max' hoặc số thực hữu hạn > 0; lỗi sẽ raise ValueError trước khi kết nối Kafka.
+    """
+    if rates is None:
+        if delay is not None:
+            if not math.isfinite(delay):
+                raise ValueError(f"Invalid --delay for loadtest: {delay}")
+            if delay <= 0:
+                return [("max", 0.0)]
+            return [(f"{1.0 / delay:g}", float(delay))]
+        raw_rates = ["50", "200", "500", "max"]
+    else:
+        if not rates:
+            raise ValueError("--rates must contain at least one value")
+        raw_rates = rates
+
+    resolved: list[tuple[str, float]] = []
+    for item in raw_rates:
+        token = str(item).strip()
+        if token.lower() == "max":
+            resolved.append(("max", 0.0))
+            continue
+        try:
+            rate_val = float(token)
+        except ValueError as exc:
+            raise ValueError(f"Invalid rate '{item}': expected 'max' or a finite number > 0") from exc
+        if not math.isfinite(rate_val) or rate_val <= 0:
+            raise ValueError(f"Invalid rate '{item}': expected 'max' or a finite number > 0")
+        resolved.append((token, 1.0 / rate_val))
+    return resolved
+
+
+def _create_kafka_producer(bootstrap_servers: str, linger_ms: int = 20):
     from kafka import KafkaProducer
 
     return KafkaProducer(
         bootstrap_servers=bootstrap_servers,
         value_serializer=lambda v: json.dumps(v, allow_nan=False).encode("utf-8"),
-        linger_ms=20,
+        linger_ms=linger_ms,
     )
 
 
@@ -227,34 +272,38 @@ def run_loadtest(
     bootstrap: str,
     topic: str,
     run_id: str,
-    rates: list[str],
+    rates: list[str] | None,
+    delay: float | None = None,
     dry_run: bool = False,
 ) -> None:
+    resolved_rates = resolve_loadtest_rates(rates, delay=delay)
+    labels = [lbl for lbl, _ in resolved_rates]
+
     if dry_run:
-        print(f"[producer][DRY-RUN] Loadtest sẵn sàng: {len(rows)} mẫu × rates={rates}")
+        print(f"[producer][DRY-RUN] Loadtest sẵn sàng: {len(rows)} mẫu × rates={labels}")
         for idx, row in enumerate(rows[:3]):
             payload = build_payload(row, run_id=f"{run_id}-dry", idx=idx)
             json.dumps(payload, allow_nan=False)
         return
 
-    producer = _create_kafka_producer(bootstrap)
+    # linger_ms=0 và gửi bất đồng bộ để không khóa cứng thông lượng ở ~50 tx/s và đo đúng độ trễ broker
+    producer = _create_kafka_producer(bootstrap, linger_ms=0)
     print("\n=== KẾT QUẢ LOAD TEST KAFKA PRODUCER ===")
     print(f"{'Target Rate':>12} | {'Sent':>6} | {'Elapsed(s)':>10} | {'Throughput':>12} | {'p50(ms)':>8} | {'p95(ms)':>8} | {'p99(ms)':>8}")
     print("-" * 82)
     try:
-        for rate_str in rates:
-            is_max = rate_str.strip().lower() == "max"
-            interval = 0.0 if is_max else 1.0 / float(rate_str)
-            sub_run_id = f"{run_id}-r{rate_str}"
+        for rate_label, interval in resolved_rates:
+            sub_run_id = f"{run_id}-r{rate_label}"
             latencies_ms: list[float] = []
+            futures = []
             start_all = time.perf_counter()
 
             for idx, row in enumerate(rows):
                 payload = build_payload(row, run_id=sub_run_id, idx=idx)
                 t0 = time.perf_counter()
                 fut = producer.send(topic, value=payload)
-                fut.get(timeout=10)
-                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                fut.add_callback(lambda _, s=t0: latencies_ms.append((time.perf_counter() - s) * 1000.0))
+                futures.append(fut)
 
                 if interval > 0:
                     target_t = start_all + (idx + 1) * interval
@@ -262,10 +311,14 @@ def run_loadtest(
                     if sleep_for > 0:
                         time.sleep(sleep_for)
 
+            producer.flush()
+            for fut in futures:
+                fut.get(timeout=10)
+
             elapsed = max(time.perf_counter() - start_all, 1e-6)
             tput = len(rows) / elapsed
             print(
-                f"{rate_str:>12} | {len(rows):>6d} | {elapsed:>10.2f} | {tput:>9.1f}/s | "
+                f"{rate_label:>12} | {len(rows):>6d} | {elapsed:>10.2f} | {tput:>9.1f}/s | "
                 f"{compute_percentile(latencies_ms, 50):>8.2f} | "
                 f"{compute_percentile(latencies_ms, 95):>8.2f} | "
                 f"{compute_percentile(latencies_ms, 99):>8.2f}",
@@ -280,8 +333,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="IE212 Kafka Transaction Producer")
     parser.add_argument("--mode", choices=["demo", "zeroday", "loadtest"], default=default_mode)
     parser.add_argument("--total", type=int, default=None, help="Tổng số giao dịch (mặc định: demo=100, zeroday=20, loadtest=500)")
-    parser.add_argument("--delay", type=float, default=_env_float("SEND_DELAY_SEC", 0.05), help="Độ trễ giữa các GD (giây)")
-    parser.add_argument("--rates", nargs="+", default=["50", "200", "500", "max"], help="Các mức tx/s cho --mode loadtest")
+    parser.add_argument("--delay", type=float, default=None, help="Độ trễ giữa các GD (giây); với loadtest sẽ quy đổi sang 1 mức 1/delay nếu không truyền --rates")
+    parser.add_argument("--rates", nargs="+", default=None, help="Các mức tx/s cho --mode loadtest (mặc định: 50 200 500 max)")
     parser.add_argument("--run-id", default=os.getenv("RUN_ID", ""), help="Mã phiên chạy (để trống tự sinh)")
     parser.add_argument("--data-path", default=_env_str("DATA_PATH", "/app/data/test_stream.csv"))
     parser.add_argument("--bootstrap", default=_env_str("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092"))
@@ -299,11 +352,15 @@ def main(argv: list[str] | None = None) -> None:
     total = args.total if args.total is not None else default_totals[args.mode]
     run_id = args.run_id.strip() if args.run_id and args.run_id.strip() else f"{args.mode}-{int(time.time())}"
 
-    rows = build_rows(mode=args.mode, path=args.data_path, total=total, seed=args.seed)
     if args.mode == "loadtest":
-        run_loadtest(rows, bootstrap=args.bootstrap, topic=args.topic, run_id=run_id, rates=args.rates, dry_run=args.dry_run)
+        # Validate --rates/--delay trước khi tốn thời gian đọc CSV hoặc mở kết nối Kafka
+        resolve_loadtest_rates(args.rates, delay=args.delay)
+        rows = build_rows(mode=args.mode, path=args.data_path, total=total, seed=args.seed)
+        run_loadtest(rows, bootstrap=args.bootstrap, topic=args.topic, run_id=run_id, rates=args.rates, delay=args.delay, dry_run=args.dry_run)
     else:
-        run_stream(rows, bootstrap=args.bootstrap, topic=args.topic, run_id=run_id, delay=args.delay, dry_run=args.dry_run)
+        delay = _env_float("SEND_DELAY_SEC", 0.05) if args.delay is None else args.delay
+        rows = build_rows(mode=args.mode, path=args.data_path, total=total, seed=args.seed)
+        run_stream(rows, bootstrap=args.bootstrap, topic=args.topic, run_id=run_id, delay=delay, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
