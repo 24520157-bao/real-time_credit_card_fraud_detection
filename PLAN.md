@@ -12,10 +12,10 @@
 
 | Thứ tự | Thành viên | Nhánh / PR | Trạng thái | Việc còn lại |
 | :---: | :--- | :--- | :---: | :--- |
-| **Merge #0** | **TV3** | `feat/docker-stage-3` (**PR #4** → `main`) | `OPEN` *(sẵn sàng)* | Code + test Chặng 3 (11 trường `ALLOWED_FIELDS`, healthcheck `/tmp/ready`, bọc `KafkaError` cho `poll`/`commit`, `.env.example`, `COPY *.py`, thay `DOCKER_PROGRESS.md` bằng `PLAN.md`) đã xong → **merge PR #4 vào `main` ngay** rồi báo TV1 & TV2 kéo `main`. |
-| **Merge #1** | **TV1** | `feat/tv1-hybrid-ml` (**PR #3** → `main`) | `OPEN` *(đã sửa review)* | Phần ML (`ml/train_isolation_forest.py`, `models/isolation_forest.joblib`, `models/threshold.json`, `hybrid_scorer.py`, `test_hybrid_scorer.py`) đã pass review → merge sau PR #4; bổ sung `services/producer/app.py` (`--mode demo\|zeroday\|loadtest`) & `images/hybrid_comparison.png`. |
-| **Merge #2** | **TV2** | `feat/tv2-streaming-alerting` → `main` | Chờ Merge #0 & #1 | Kéo `main` sau PR #4 & #3; nâng cấp `services/consumer/` (Hybrid + heartbeat) và `services/alert_worker/notifier.py` (Telegram/Discord + cooldown). |
-| **Merge #3** | **TV3** | `feat/docker-stage-4-5` (**PR #5**) | `OPEN` *(xong code TV3)* | Đã xong Shadow Twin Compose, `seed_mock_mongo.py`, Hybrid Dashboard, `fallback-rule-worker`, `README.md` → rebase lên `main` sau Merge #2, diễn tập 3 bài test Demo Checklist, chèn ảnh kết quả vào `README.md` và merge. |
+| **Merge #0** | **TV3** | `feat/docker-stage-3` (**PR #4** → `main`) | `MERGED` | Đã merge (11 trường `ALLOWED_FIELDS`, healthcheck `/tmp/ready`, bọc `KafkaError`, `.env.example`, `PLAN.md`). |
+| **Merge #1** | **TV1** | `feat/tv1-hybrid-ml` (**PR #3**) & `feat/eval-producer` (**PR #7**) | `MERGED` | Đã merge phần ML (`ml/train_isolation_forest.py`, `models/isolation_forest.joblib`, `models/threshold.json`, `hybrid_scorer.py`) và Producer 3 mode + `images/hybrid_comparison.png`. |
+| **Merge #2** | **TV2** | `feat/tv2-streaming-alerting` (**PR #6** → `main`) | `MERGED` | Đã merge `services/consumer/` (Hybrid + heartbeat) và `services/alert_worker/notifier.py` (Telegram/Discord + cooldown). |
+| **Merge #3** | **TV3** | `feat/docker-stage-4-5` (**PR #5** → `main`) | `OPEN` *(đã sync `main` & sửa audit)* | Đã đồng bộ `main`, sửa startup grace `45s`, tách lọc `risk_tier` / dedup bảng Dashboard và dọn tài liệu → diễn tập 3 bài test Demo Checklist, chèn ảnh kết quả vào `README.md` và merge. |
 
 ---
 
@@ -93,8 +93,8 @@
 
 1. **Airlock 2 chiều & Zero-Leakage:** Từ `consumer-rf-v2`, `consumer-hybrid-v3`, `mongodb`, `fallback-rule-worker` thử nối `1.1.1.1:443` đều bị chặn (`Network is unreachable`). Từ `alert-worker` kết nối ngoài `EXTERNAL_OK`, gửi được Telegram/Discord thật, và payload trên `fraud_alerts` tuyệt đối không chứa `V1..V28`.
 2. **Shadow Twin + Zero-day Live:** Chạy song song `consumer-rf-v2` & `consumer-hybrid-v3`, mở `http://127.0.0.1:8501`, bắn `producer` với `--mode demo --total 100 --delay 0.2` và `--mode zeroday --total 20 --delay 0.4`. Xác nhận bảng Shadow Twin thể hiện `hybrid_v3` bắt thêm ca Zero-day mà `rf_v2` bỏ sót, biểu đồ Scatter sáng cam góc trên trái, Telegram/Discord gom batch + cooldown đúng.
-3. **Chaos Engineering (`docker stop/start` giữa luồng):** Đang bắn giao dịch, chạy `docker stop ie212-consumer-hybrid-v3` rồi `docker start ie212-consumer-hybrid-v3`. Ghi nhận 4 chỉ số cho báo cáo:
-   - Thời gian Dashboard bật banner `DEGRADED_MODE` (~10–12s).
+3. **Chaos Engineering (`docker stop/kill/start` giữa luồng):** Đang bắn giao dịch, chạy `docker stop ie212-consumer-hybrid-v3` (chuyển nhanh ~2–3s qua heartbeat `STOPPED`) hoặc `docker kill ie212-consumer-hybrid-v3` (timeout heartbeat ~10–12s), rồi `docker start ie212-consumer-hybrid-v3`. Ghi nhận 4 chỉ số cho báo cáo:
+   - Thời gian Dashboard bật banner `DEGRADED_MODE` (~2–3s với `docker stop`; ~10–12s với `docker kill`).
    - Số giao dịch `fallback-rule-worker` xử lý thay và bắn cảnh báo `[DEGRADED_MODE]`.
    - Thời gian hồi phục về `NORMAL` sau `docker start`.
    - Truy vấn MongoDB xác nhận `hybrid_v3` có **0 mất, 0 trùng** nhờ Spark Checkpoint + Unique Compound Index.
@@ -104,8 +104,8 @@
 ## 7. Checklist nghiệm thu (Definition of Done)
 
 - [x] Chặng 1–2 (`PR #1`): Hạ tầng Airlock, Kafka, MongoDB, Producer, Dashboard, Consumer baseline đã merge vào `main`.
-- [ ] **Merge #0 (`PR #4`):** Code Chặng 3 (11 trường an toàn, healthcheck `/tmp/ready`, `.env.example`) đã xong — chờ bấm merge vào `main`.
-- [ ] **Merge #1 (`PR #3` TV1):** Isolation Forest + `HybridScorer` đã pass review — chờ merge sau PR #4 và hoàn thiện Producer `--mode` + `images/hybrid_comparison.png`.
-- [ ] **Merge #2 (TV2):** Spark Hybrid Consumer + Heartbeat + `AlertNotifier` Telegram/Discord đã merge vào `main`.
-- [x] Chặng 4 & 5.1 (`PR #5` phần TV3): Shadow Twin Compose (`consumer-hybrid-v3`), `seed_mock_mongo.py` (`SUSPICIOUS_ZERODAY`), Hybrid Dashboard + Plotly (`test_dashboard.py` PASS), `fallback-rule-worker` (`test_fallback_worker.py` PASS), `README.md` và các mục Must fix (#1–4) & Should fix (#5–9) PR #5 đã hoàn tất trên nhánh `feat/docker-stage-4-5`.
-- [ ] **Merge #3 (`PR #5`) & Demo:** Rebase `feat/docker-stage-4-5` lên `main`, vượt qua đủ 3 bài test Demo Checklist, bổ sung ảnh demo vào `README.md` và merge vào `main`.
+- [x] **Merge #0 (`PR #4`):** Code Chặng 3 (11 trường an toàn, healthcheck `/tmp/ready`, `.env.example`) đã merge vào `main`.
+- [x] **Merge #1 (`PR #3` & `PR #7` TV1):** Isolation Forest + `HybridScorer` + Producer 3 mode + `images/hybrid_comparison.png` đã merge vào `main`.
+- [x] **Merge #2 (`PR #6` TV2):** Spark Hybrid Consumer + Heartbeat + `AlertNotifier` Telegram/Discord đã merge vào `main`.
+- [x] Chặng 4 & 5.1 (`PR #5` phần TV3): Shadow Twin Compose (`consumer-hybrid-v3`), `seed_mock_mongo.py`, Hybrid Dashboard + Plotly, `fallback-rule-worker`, `README.md`, sync `main` và sửa audit (`45s` grace, Dashboard KPI/dedup) đã hoàn tất trên nhánh `feat/docker-stage-4-5`.
+- [ ] **Merge #3 (`PR #5`) & Demo:** Vượt qua đủ 3 bài test Demo Checklist, bổ sung ảnh demo vào `README.md` và merge vào `main`.

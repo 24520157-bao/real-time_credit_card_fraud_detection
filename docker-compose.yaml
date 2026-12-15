@@ -66,7 +66,6 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
-  # TODO(TEAM-TV1): Bổ sung CLI --mode (demo|zeroday|loadtest) và đọc CSV streaming trong services/producer/app.py (giữ trong mem_limit 384m).
   producer:
     build:
       context: .
@@ -121,7 +120,6 @@ services:
       start_period: 15s
     restart: unless-stopped
 
-  # TODO(TEAM-TV2): Đọc SCORING_MODE=rf_only, PUBLISH_ALERTS=false và HEARTBEAT_ENABLED=false trong services/consumer/app.py để chỉ lưu MongoDB làm baseline, không đẩy trùng fraud_alerts.
   consumer-rf-v2:
     build:
       context: .
@@ -157,7 +155,6 @@ services:
     mem_limit: 1280m
     restart: unless-stopped
 
-  # TODO(TEAM-TV1,TEAM-TV2): TV1 cung cấp models/isolation_forest.joblib + anomaly_threshold trong models/threshold.json + services/consumer/hybrid_scorer.py; TV2 đổi consumer/Dockerfile sang COPY *.py, nối SCORING_MODE=hybrid, PUBLISH_ALERTS=true và heartbeat service_heartbeats (_id=consumer-hybrid-v3, 3s/lần).
   consumer-hybrid-v3:
     build:
       context: .
@@ -232,7 +229,6 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # TODO(TEAM-TV2): Thêm services/alert_worker/notifier.py (Telegram/Discord + cooldown) và gọi trong send_alerts() của services/alert_worker/app.py.
   alert-worker:
     build:
       context: .

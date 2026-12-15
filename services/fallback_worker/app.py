@@ -68,13 +68,16 @@ def is_primary_healthy(
     timeout_sec: float,
     started_at: float | None = None,
 ) -> bool:
-    # TODO(TEAM-TV2): Đảm bảo consumer-hybrid-v3 ghi heartbeat _id="consumer-hybrid-v3" (status="ALIVE", last_seen=time.time()) mỗi 3s vào service_heartbeats để Circuit Breaker tự hạ về STANDBY.
+    # Spark JVM + Hybrid model cold-start takes ~25-30s on WSL2; grace 45s avoids false DEGRADED_MODE on boot.
+    in_startup_grace = started_at is not None and (now - started_at) <= max(timeout_sec, 45.0)
     if hb_doc is None:
-        return started_at is not None and (now - started_at) <= max(timeout_sec, 20.0)
-    if not isinstance(hb_doc, dict) or hb_doc.get("status") != "ALIVE":
+        return in_startup_grace
+    if not isinstance(hb_doc, dict):
         return False
     last_seen = _finite_num(hb_doc.get("last_seen"))
-    if last_seen is None:
+    if in_startup_grace and last_seen is not None and last_seen < started_at:
+        return True
+    if hb_doc.get("status") != "ALIVE" or last_seen is None:
         return False
     return (now - last_seen) <= timeout_sec
 
@@ -177,7 +180,6 @@ def build_fallback_doc(tx: dict, processed_at: float, model_version: str = "fall
 
 
 def build_alert_payload(doc: dict) -> dict:
-    # TODO(TEAM-TV2): Khi alert-worker gắn notifier.py, các bản tin degraded_mode=True từ đây sẽ tự hiện cảnh báo [DEGRADED_MODE] lên Telegram/Discord.
     return {
         "transaction_id": doc["transaction_id"],
         "run_id": doc["run_id"],

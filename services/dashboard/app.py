@@ -19,8 +19,8 @@ TIER_COLORS = {
     "MEDIUM_ZERODAY": "#F39C12",
     "LOW": "#2ECC71",
 }
-DEFAULT_RF_THRESHOLD = 0.4698
-DEFAULT_IF_THRESHOLD = 0.62
+DEFAULT_RF_THRESHOLD = 0.3094
+DEFAULT_IF_THRESHOLD = 0.6098
 
 
 def mongo_client_kwargs(uri: str) -> dict:
@@ -46,7 +46,6 @@ def _finite_float(val) -> float | None:
 
 
 def load_thresholds(path: str | None = None) -> tuple[float, float, bool]:
-    # TODO(TEAM-TV1): Khi TV1 thêm anomaly_threshold vào models/threshold.json, Dashboard tự dùng ngưỡng thật thay cho fallback 0.62.
     target = path or os.getenv("THRESHOLD_PATH", "/app/models/threshold.json")
     rf_th = DEFAULT_RF_THRESHOLD
     if_th = DEFAULT_IF_THRESHOLD
@@ -102,7 +101,6 @@ def evaluate_system_status(
     now: float,
     timeout_sec: float = 10.0,
 ) -> dict:
-    # TODO(TEAM-TV2): Khi TV2 bật heartbeat _id="consumer-hybrid-v3" (3s/lần) trong services/consumer/app.py, banner tự phản ánh trạng thái thực tế.
     hybrid_age = None
     if isinstance(hybrid_hb, dict):
         last_seen = _finite_float(hybrid_hb.get("last_seen"))
@@ -171,15 +169,45 @@ def effective_risk_tier_expr() -> dict:
     }
 
 
-def build_match(run_id: str, model_version: str, risk_tier: str = "Tất cả") -> dict:
+def build_match(run_id: str, model_version: str) -> dict:
     match: dict = {}
     if run_id and run_id.strip():
         match["run_id"] = run_id.strip()
     if model_version and model_version != "Tất cả":
         match["model_version"] = model_version
-    if risk_tier in RISK_TIERS:
-        match["$expr"] = {"$eq": [effective_risk_tier_expr(), risk_tier]}
     return match
+
+
+def _dedup_by_tx_stages(output_doc) -> list[dict]:
+    """Keep one record per transaction_id when viewing all models (hybrid_v3 > fallback_rules > rf_v2)."""
+    return [
+        {
+            "$addFields": {
+                "_prio": {
+                    "$switch": {
+                        "branches": [
+                            {"case": {"$eq": ["$model_version", "hybrid_v3"]}, "then": 1},
+                            {"case": {"$eq": ["$model_version", "fallback_rules"]}, "then": 2},
+                            {"case": {"$eq": ["$model_version", "rf_v2"]}, "then": 3},
+                        ],
+                        "default": 4,
+                    }
+                }
+            }
+        },
+        {
+            "$group": {
+                "_id": "$transaction_id",
+                "doc": {
+                    "$top": {
+                        "sortBy": {"_prio": 1, "processed_at": -1},
+                        "output": output_doc,
+                    }
+                },
+            }
+        },
+        {"$replaceRoot": {"newRoot": "$doc"}},
+    ]
 
 
 def _tier_metrics_group(group_id) -> dict:
@@ -207,52 +235,47 @@ def _tier_metrics_group(group_id) -> dict:
     }
 
 
-def build_kpi_pipeline(run_id: str, model_version: str, risk_tier: str = "Tất cả") -> list[dict]:
-    base_match = build_match(run_id, model_version)
+def build_kpi_pipeline(run_id: str, model_version: str) -> list[dict]:
     pipeline: list[dict] = [
-        {"$match": base_match},
+        {"$match": build_match(run_id, model_version)},
         {"$addFields": {"_tier": effective_risk_tier_expr()}},
     ]
     if not model_version or model_version == "Tất cả":
-        # Tránh cộng đúp khi Shadow Twin ghi 2 bản ghi cho cùng transaction_id (ưu tiên hybrid_v3 > fallback_rules > rf_v2)
         pipeline.extend(
-            [
+            _dedup_by_tx_stages(
                 {
-                    "$addFields": {
-                        "_prio": {
-                            "$switch": {
-                                "branches": [
-                                    {"case": {"$eq": ["$model_version", "hybrid_v3"]}, "then": 1},
-                                    {"case": {"$eq": ["$model_version", "fallback_rules"]}, "then": 2},
-                                    {"case": {"$eq": ["$model_version", "rf_v2"]}, "then": 3},
-                                ],
-                                "default": 4,
-                            }
-                        }
-                    }
-                },
-                {
-                    "$group": {
-                        "_id": "$transaction_id",
-                        "doc": {
-                            "$top": {
-                                "sortBy": {"_prio": 1, "processed_at": -1},
-                                "output": {
-                                    "_tier": "$_tier",
-                                    "actual_class": "$actual_class",
-                                    "latency_ms": "$latency_ms",
-                                    "Amount": "$Amount",
-                                },
-                            }
-                        },
-                    }
-                },
-                {"$replaceRoot": {"newRoot": "$doc"}},
-            ]
+                    "_tier": "$_tier",
+                    "actual_class": "$actual_class",
+                    "latency_ms": "$latency_ms",
+                    "Amount": "$Amount",
+                }
+            )
         )
+    pipeline.append({"$group": _tier_metrics_group(None)})
+    return pipeline
+
+
+def build_recent_pipeline(
+    run_id: str,
+    model_version: str,
+    risk_tier: str = "Tất cả",
+    limit: int = 200,
+) -> list[dict]:
+    pipeline: list[dict] = [
+        {"$match": build_match(run_id, model_version)},
+        {"$addFields": {"_tier": effective_risk_tier_expr()}},
+    ]
+    if not model_version or model_version == "Tất cả":
+        pipeline.extend(_dedup_by_tx_stages("$$ROOT"))
     if risk_tier in RISK_TIERS:
         pipeline.append({"$match": {"_tier": risk_tier}})
-    pipeline.append({"$group": _tier_metrics_group(None)})
+    pipeline.extend(
+        [
+            {"$sort": {"processed_at": -1}},
+            {"$limit": limit},
+            {"$project": {"_id": 0, "_tier": 0, "_prio": 0}},
+        ]
+    )
     return pipeline
 
 
@@ -475,7 +498,8 @@ def main():
     model_version = st.sidebar.selectbox(
         "Lọc theo model_version", merge_model_options(st.session_state["extra_models"])
     )
-    risk_tier = st.sidebar.selectbox("Lọc theo risk_tier", ["Tất cả", *RISK_TIERS])
+    risk_tier = st.sidebar.selectbox("Lọc bảng giao dịch theo risk_tier", ["Tất cả", *RISK_TIERS])
+    st.sidebar.caption("Bộ lọc `risk_tier` chỉ lọc hàng đợi & nhật ký bên dưới (KPI và Confusion Matrix luôn tính toàn bộ).")
 
     st.sidebar.markdown("---")
     st.sidebar.caption(
@@ -496,7 +520,6 @@ def main():
                 st.sidebar.error(f"Không xóa được database: {exc}")
 
     timeout_sec = float(os.getenv("HEARTBEAT_TIMEOUT_SEC", "10"))
-    match = build_match(run_id, model_version, risk_tier)
 
     @st.fragment(run_every=2 if auto_refresh else None)
     def render_dashboard():
@@ -522,9 +545,9 @@ def main():
             else:
                 st.success(f"🟢 **NORMAL** — {status_info['reason']}")
 
-            agg = list(tx_col.aggregate(build_kpi_pipeline(run_id, model_version, risk_tier)))
+            agg = list(tx_col.aggregate(build_kpi_pipeline(run_id, model_version)))
             recent_docs = (
-                list(tx_col.find(match, {"_id": 0}).sort("processed_at", -1).limit(200))
+                list(tx_col.aggregate(build_recent_pipeline(run_id, model_version, risk_tier)))
                 if agg
                 else []
             )
@@ -550,7 +573,7 @@ def main():
             )
         else:
             st.info(
-                "⏳ Không có bản ghi khớp bộ lọc `model_version` / `risk_tier` hiện tại "
+                "⏳ Không có bản ghi khớp bộ lọc `run_id` / `model_version` hiện tại "
                 "(hoặc đang chờ dữ liệu từ Kafka / `seed_mock_mongo.py`)."
             )
         st.divider()
@@ -568,10 +591,9 @@ def main():
 
         recent = prepare_display_df(recent_docs)
         if recent.empty:
-            st.info("⏳ Chưa có giao dịch hiển thị...")
+            st.info(f"⏳ Không có giao dịch ở tầng `{risk_tier}` trong bộ lọc hiện tại.")
             return
 
-        # TODO(TEAM-TV2): Khi consumer-hybrid-v3 ghi alert_queued=True và alert-worker gắn notifier.py, cột Airlock phản ánh trạng thái đẩy cảnh báo thực tế.
         left, right = st.columns([1.3, 1])
         with left:
             st.subheader("🚨 Hàng đợi cảnh báo (`HIGH` & `MEDIUM_ZERODAY`)")

@@ -1,4 +1,3 @@
-# TODO(TEAM-TV1,TEAM-TV2): Script mock tạm thời để TV3 kiểm thử Dashboard Hybrid + DEGRADED_MODE trước khi TV1 & TV2 merge luồng thật.
 import argparse
 import os
 import random
@@ -96,7 +95,7 @@ def build_mock_docs(run_id: str, now: float, degraded: bool = False) -> tuple[li
             tx_docs.append(
                 _make_doc(
                     tx_id, run_id, "hybrid_v3", tx_time, amount, actual_class, False,
-                    1, f_score, a_score, a_score >= 0.62, "HIGH", "BLOCK_CARD", True, False, ev_ts, hyb_lat,
+                    1, f_score, a_score, a_score >= 0.6098, "HIGH", "BLOCK_CARD", True, False, ev_ts, hyb_lat,
                 )
             )
             tx_docs.append(
