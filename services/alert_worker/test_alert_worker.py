@@ -8,6 +8,7 @@ from kafka.errors import CommitFailedError, KafkaTimeoutError
 from kafka.structs import OffsetAndMetadata, TopicPartition
 
 from app import ALLOWED_FIELDS, mark_seen, parse_alert, process_once, send_alerts, update_ready_state
+from notifier import AlertNotifier
 
 # 1. Strips V1..V28 and arbitrary extra fields, keeping exact 11 ALLOWED_FIELDS (legacy rf_v2 maps risk_level -> risk_tier)
 dirty = json.dumps(
@@ -176,7 +177,7 @@ assert list(seen.keys()) == [("TX-1", "rf_v2"), ("TX-2", "rf_v2")]
 # 6. OffsetAndMetadata 3-arg signature (kafka-python 2.2+ compat) and batch stub send_alerts
 om = OffsetAndMetadata(1, "", -1)
 assert om.offset == 1 and om.leader_epoch == -1
-assert send_alerts([parsed, hybrid_parsed, degraded_parsed]) is True
+assert send_alerts([parsed, hybrid_parsed, degraded_parsed], notifier=AlertNotifier(enabled=False)) is True
 
 # 7. Healthcheck ready file is removed after 3 consecutive send failures and recreated on recovery
 with tempfile.TemporaryDirectory() as tmpdir:
