@@ -156,12 +156,9 @@ def main():
         raise ValueError(f"Unsupported SCORING_MODE: {scoring_mode}")
     publish_alerts = _env_bool("PUBLISH_ALERTS", True)
     heartbeat_enabled = _env_bool("HEARTBEAT_ENABLED", False)
-    heartbeat_interval_sec = float(os.getenv("HEARTBEAT_INTERVAL_SEC", "3"))
+    heartbeat_interval_sec = float((os.getenv("HEARTBEAT_INTERVAL_SEC") or "").strip() or "3")
     checkpoint_dir = os.getenv("CHECKPOINT_DIR", "/app/checkpoint")
     driver_mem = os.getenv("SPARK_DRIVER_MEMORY", "768m")
-
-    with open(threshold_path, encoding="utf-8") as f:
-        threshold = float(json.load(f)["threshold"])
 
     hybrid_scorer = None
     if scoring_mode == "hybrid":
@@ -172,6 +169,9 @@ def main():
 
         hybrid_scorer = HybridScorer(model_if_path, threshold_path)
         threshold = hybrid_scorer.threshold
+    else:
+        with open(threshold_path, encoding="utf-8") as f:
+            threshold = float(json.load(f)["threshold"])
 
     mongo_client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
     db = mongo_client[mongo_db]
@@ -349,21 +349,26 @@ def main():
     try:
         while query.isActive and not stopping:
             query.awaitTermination(1)
-            if heartbeat_enabled and (time.monotonic() - last_hb) >= heartbeat_interval_sec:
+            if (
+                heartbeat_enabled
+                and query.isActive
+                and not stopping
+                and (time.monotonic() - last_hb) >= heartbeat_interval_sec
+            ):
                 try:
                     write_heartbeat(hb_col, service_name, model_version, "ALIVE")
                     last_hb = time.monotonic()
                 except Exception as exc:
                     print(f"[consumer:{model_version}][WARN] Heartbeat failed ({type(exc).__name__})", flush=True)
     finally:
-        if query.isActive:
-            query.stop()
-        spark.stop()
         if heartbeat_enabled:
             try:
                 write_heartbeat(hb_col, service_name, model_version, "STOPPED")
             except Exception as exc:
                 print(f"[consumer:{model_version}][WARN] Final heartbeat failed ({type(exc).__name__})", flush=True)
+        if query.isActive:
+            query.stop()
+        spark.stop()
         if alert_producer is not None:
             alert_producer.close()
         mongo_client.close()

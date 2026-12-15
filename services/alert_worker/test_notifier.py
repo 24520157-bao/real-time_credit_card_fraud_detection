@@ -149,7 +149,7 @@ def test_batch_aggregation_message():
 def test_cooldown_blocks_spam():
     with (
         patch("notifier.requests.post", return_value=_resp()) as mock_post,
-        patch("notifier.time.monotonic", side_effect=[100.0, 100.5, 111.0]),
+        patch("notifier.time.monotonic", side_effect=[0.0, 0.5, 11.0]),
     ):
         notifier = AlertNotifier(cooldown_sec=10, telegram_token="tok", telegram_chat_id="123")
         assert notifier.deliver_batch([_make_alert("TXN-1")]) == "sent"
@@ -188,7 +188,7 @@ def test_fault_tolerance_and_no_secret_leak():
         )
         assert rate_limited.deliver_batch([_make_alert("TXN-2")]) == "failed"
         assert rate_limited.notify_batch([_make_alert("TXN-3")]) is False
-        assert rate_limited._last_sent_ts == 0.0
+        assert rate_limited._last_sent_ts is None
 
 
 def test_send_alerts_worker_contract_and_from_env():
@@ -210,6 +210,18 @@ def test_send_alerts_worker_contract_and_from_env():
         assert env_notifier.cooldown_sec == 15.0
         assert send_alerts([_make_alert("TXN-SKIP")], notifier=env_notifier) is True
 
+    with patch.dict(
+        os.environ,
+        {
+            "ALERT_COOLDOWN_SEC": "",
+            "ALERT_HTTP_TIMEOUT_SEC": "  ",
+        },
+        clear=False,
+    ):
+        blank_env_notifier = AlertNotifier.from_env()
+        assert blank_env_notifier.cooldown_sec == 10.0
+        assert blank_env_notifier.timeout == 5
+
     with (
         patch("notifier.requests.post", return_value=_resp(ok=True, status_code=200)),
         patch("notifier.time.monotonic", side_effect=[100.0, 101.0]),
@@ -225,6 +237,9 @@ def test_send_alerts_worker_contract_and_from_env():
 
 def test_live_send():
     import pytest
+
+    if os.getenv("RUN_LIVE_ALERT_TESTS") != "1":
+        pytest.skip("Set RUN_LIVE_ALERT_TESTS=1 to run live delivery test")
 
     try:
         from dotenv import load_dotenv

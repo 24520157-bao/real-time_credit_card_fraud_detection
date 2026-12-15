@@ -59,7 +59,7 @@ class AlertNotifier:
         self.telegram_chat_id = (telegram_chat_id or "").strip()
         self.discord_webhook_url = (discord_webhook_url or "").strip()
         self.timeout = timeout
-        self._last_sent_ts: float = 0.0
+        self._last_sent_ts: float | None = None
 
     @classmethod
     def from_env(cls) -> "AlertNotifier":
@@ -72,11 +72,11 @@ class AlertNotifier:
         return cls(
             enabled=_env_bool("ALERT_ENABLED", True),
             include_medium=include_medium,
-            cooldown_sec=float(os.getenv("ALERT_COOLDOWN_SEC", "10")),
+            cooldown_sec=float((os.getenv("ALERT_COOLDOWN_SEC") or "").strip() or "10"),
             telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
             discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", ""),
-            timeout=int(os.getenv("ALERT_HTTP_TIMEOUT_SEC", "5")),
+            timeout=int((os.getenv("ALERT_HTTP_TIMEOUT_SEC") or "").strip() or "5"),
         )
 
     def is_alertable(self, doc: dict[str, Any]) -> bool:
@@ -201,7 +201,7 @@ class AlertNotifier:
             return "skipped"
 
         now = time.monotonic()
-        if self.cooldown_sec > 0 and self._last_sent_ts > 0 and (now - self._last_sent_ts) < self.cooldown_sec:
+        if self.cooldown_sec > 0 and self._last_sent_ts is not None and (now - self._last_sent_ts) < self.cooldown_sec:
             logger.info("Alert skipped due to cooldown (%.1fs remaining)", self.cooldown_sec - (now - self._last_sent_ts))
             return "skipped"
 

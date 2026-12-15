@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 from app import build_alert_payload, build_mongo_doc, classify_rf_only, write_heartbeat
@@ -40,7 +41,10 @@ EXPECTED_ALERT_KEYS = {
 }
 
 
-def _resolve_model_file(app_name: str, repo_rel: str) -> str:
+def _resolve_model_file(env_key: str, app_name: str, repo_rel: str) -> str | None:
+    env_val = (os.getenv(env_key) or "").strip()
+    if env_val and Path(env_val).exists():
+        return env_val
     here = Path(__file__).resolve()
     candidates = [here.parent / "models" / app_name, here.parent / app_name]
     if len(here.parents) > 2:
@@ -48,7 +52,22 @@ def _resolve_model_file(app_name: str, repo_rel: str) -> str:
     for p in candidates:
         if p.exists():
             return str(p)
-    return str(candidates[0])
+    return None
+
+
+class _StubHybridScorer:
+    """Fallback scorer when isolation_forest.joblib is not mounted (e.g., consumer-rf-v2 on main)."""
+
+    threshold = 0.3094
+    anomaly_threshold = 0.6098
+
+    def classify(self, fraud_score: float, anomaly_score: float) -> dict:
+        is_anomaly = float(anomaly_score) >= self.anomaly_threshold
+        if float(fraud_score) >= self.threshold:
+            return {"prediction": 1, "is_anomaly": is_anomaly, "risk_tier": "HIGH", "status": "FRAUD", "recommended_action": "BLOCK_CARD"}
+        if is_anomaly:
+            return {"prediction": 0, "is_anomaly": True, "risk_tier": "MEDIUM_ZERODAY", "status": "SUSPICIOUS_ZERODAY", "recommended_action": "SEND_OTP"}
+        return {"prediction": 0, "is_anomaly": False, "risk_tier": "LOW", "status": "LEGIT", "recommended_action": "ALLOW"}
 
 
 # 1. rf_only mode (HIGH & LOW, publish_alerts False vs True)
@@ -68,11 +87,10 @@ assert rf_doc["anomaly_score"] is None and rf_doc["is_anomaly"] is False
 assert rf_doc["recommended_action"] == "BLOCK_CARD" and rf_doc["alert_queued"] is False
 assert rf_doc["actual_class"] is None and rf_doc["latency_ms"] == 0.0 and rf_doc["is_synthetic_zeroday"] is False
 
-# 2. hybrid mode with real HybridScorer (HIGH, MEDIUM_ZERODAY, LOW)
-scorer = HybridScorer(
-    _resolve_model_file("isolation_forest.joblib", "models/isolation_forest.joblib"),
-    _resolve_model_file("threshold.json", "models/threshold.json"),
-)
+# 2. hybrid mode with real HybridScorer when model files exist, else stub fallback
+if_path = _resolve_model_file("MODEL_IF_PATH", "isolation_forest.joblib", "models/isolation_forest.joblib")
+thr_path = _resolve_model_file("THRESHOLD_PATH", "threshold.json", "models/threshold.json")
+scorer = HybridScorer(if_path, thr_path) if (if_path and thr_path) else _StubHybridScorer()
 base_features = {c: 0.0 for c in IF_FEATURES}
 
 zd_doc = build_mongo_doc(
