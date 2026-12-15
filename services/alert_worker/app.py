@@ -6,6 +6,7 @@ import signal
 import time
 
 from kafka import KafkaConsumer
+from kafka.errors import KafkaError
 from kafka.structs import OffsetAndMetadata
 
 ALLOWED_FIELDS = (
@@ -126,6 +127,111 @@ def send_alerts(alerts: list[dict]) -> bool:
     return True
 
 
+def _sleep_with_stop(seconds: int, is_stopping) -> None:
+    for _ in range(seconds):
+        if is_stopping():
+            break
+        time.sleep(1)
+
+
+def process_once(
+    consumer,
+    seen: OrderedDict[tuple[str, str], None],
+    max_seen: int,
+    backoff: int,
+    consecutive_failures: int,
+    send_failed: bool,
+    is_stopping,
+    send_fn=send_alerts,
+    ready_file: str = READY_FILE,
+    sleep_fn=_sleep_with_stop,
+) -> tuple[int, int, bool]:
+    try:
+        records = consumer.poll(timeout_ms=1000)
+    except KafkaError as exc:
+        print(f"[alert-worker][ERROR] Kafka poll failed ({type(exc).__name__})", flush=True)
+        consecutive_failures = update_ready_state(False, consecutive_failures, ready_file=ready_file)
+        sleep_fn(backoff, is_stopping)
+        return min(backoff * 2, 30), consecutive_failures, send_failed
+
+    if not records:
+        # Khôi phục /tmp/ready khi Kafka hồi lại trên topic rỗng, nhưng không xóa lỗi của send_alerts()
+        if consecutive_failures > 0 and not send_failed:
+            consecutive_failures = update_ready_state(True, consecutive_failures, ready_file=ready_file)
+            backoff = 1
+        return backoff, consecutive_failures, send_failed
+
+    batch_alerts: list[dict] = []
+    batch_keys: list[tuple[str, str]] = []
+    batch_key_set: set[tuple[str, str]] = set()
+    first_offsets: dict = {}
+    last_offsets: dict = {}
+
+    for tp, msgs in records.items():
+        for msg in msgs:
+            if is_stopping():
+                try:
+                    consumer.seek(tp, msg.offset)
+                except KafkaError:
+                    pass
+                break
+            first_offsets.setdefault(tp, msg.offset)
+            alert = parse_alert(msg.value)
+            if alert is None:
+                print(
+                    f"[alert-worker][WARN] Skipping invalid message partition={tp.partition} offset={msg.offset}",
+                    flush=True,
+                )
+                last_offsets[tp] = msg.offset
+                continue
+            key = (alert["transaction_id"], alert["model_version"])
+            if key in seen or key in batch_key_set:
+                if key in seen:
+                    seen.move_to_end(key)
+                last_offsets[tp] = msg.offset
+                continue
+            batch_alerts.append(alert)
+            batch_keys.append(key)
+            batch_key_set.add(key)
+            last_offsets[tp] = msg.offset
+
+    ok = True
+    if batch_alerts:
+        try:
+            ok = bool(send_fn(batch_alerts))
+        except Exception as exc:
+            # Chỉ in tên lớp ngoại lệ để không lộ token/webhook URL ra log
+            print(f"[alert-worker][ERROR] send_alerts failed ({type(exc).__name__})", flush=True)
+            ok = False
+        send_failed = not ok
+        consecutive_failures = update_ready_state(ok, consecutive_failures, ready_file=ready_file)
+
+    if ok:
+        for key in batch_keys:
+            mark_seen(seen, key, max_seen)
+        if last_offsets:
+            try:
+                consumer.commit(
+                    offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
+                )
+            except KafkaError as exc:
+                print(f"[alert-worker][ERROR] Kafka commit failed ({type(exc).__name__})", flush=True)
+                consecutive_failures = update_ready_state(False, consecutive_failures, ready_file=ready_file)
+                sleep_fn(backoff, is_stopping)
+                return min(backoff * 2, 30), consecutive_failures, send_failed
+            if consecutive_failures > 0 and not send_failed:
+                consecutive_failures = update_ready_state(True, consecutive_failures, ready_file=ready_file)
+        return 1, consecutive_failures, send_failed
+
+    for tp, off in first_offsets.items():
+        try:
+            consumer.seek(tp, off)
+        except KafkaError as exc:
+            print(f"[alert-worker][ERROR] Kafka seek failed ({type(exc).__name__})", flush=True)
+    sleep_fn(backoff, is_stopping)
+    return min(backoff * 2, 30), consecutive_failures, send_failed
+
+
 def main():
     bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
     alert_topic = os.getenv("ALERT_TOPIC", "fraud_alerts")
@@ -166,70 +272,19 @@ def main():
     seen: OrderedDict[tuple[str, str], None] = OrderedDict()
     backoff = 1
     consecutive_failures = 0
+    send_failed = False
 
     try:
         while not stopping:
-            records = consumer.poll(timeout_ms=1000)
-            if not records:
-                continue
-
-            batch_alerts: list[dict] = []
-            batch_keys: list[tuple[str, str]] = []
-            batch_key_set: set[tuple[str, str]] = set()
-            first_offsets: dict = {}
-            last_offsets: dict = {}
-
-            for tp, msgs in records.items():
-                for msg in msgs:
-                    if stopping:
-                        consumer.seek(tp, msg.offset)
-                        break
-                    first_offsets.setdefault(tp, msg.offset)
-                    alert = parse_alert(msg.value)
-                    if alert is None:
-                        print(
-                            f"[alert-worker][WARN] Skipping invalid message partition={tp.partition} offset={msg.offset}",
-                            flush=True,
-                        )
-                        last_offsets[tp] = msg.offset
-                        continue
-                    key = (alert["transaction_id"], alert["model_version"])
-                    if key in seen or key in batch_key_set:
-                        if key in seen:
-                            seen.move_to_end(key)
-                        last_offsets[tp] = msg.offset
-                        continue
-                    batch_alerts.append(alert)
-                    batch_keys.append(key)
-                    batch_key_set.add(key)
-                    last_offsets[tp] = msg.offset
-
-            ok = True
-            if batch_alerts:
-                try:
-                    ok = bool(send_alerts(batch_alerts))
-                except Exception as exc:
-                    # Chỉ in tên lớp ngoại lệ để không lộ token/webhook URL ra log
-                    print(f"[alert-worker][ERROR] send_alerts failed ({type(exc).__name__})", flush=True)
-                    ok = False
-                consecutive_failures = update_ready_state(ok, consecutive_failures)
-
-            if ok:
-                for key in batch_keys:
-                    mark_seen(seen, key, max_seen)
-                if last_offsets:
-                    consumer.commit(
-                        offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
-                    )
-                backoff = 1
-            else:
-                for tp, off in first_offsets.items():
-                    consumer.seek(tp, off)
-                for _ in range(backoff):
-                    if stopping:
-                        break
-                    time.sleep(1)
-                backoff = min(backoff * 2, 30)
+            backoff, consecutive_failures, send_failed = process_once(
+                consumer,
+                seen,
+                max_seen,
+                backoff,
+                consecutive_failures,
+                send_failed,
+                lambda: stopping,
+            )
     finally:
         try:
             os.remove(READY_FILE)
