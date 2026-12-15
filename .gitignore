@@ -7,3 +7,10 @@ aiven/
 # File rác
 .ipynb_checkpoints/
 __pycache__/
+
+.env
+.idea/
+.venv/
+checkpoints/
+*.p12
+*.jks

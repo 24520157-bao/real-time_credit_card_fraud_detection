@@ -1,0 +1,143 @@
+networks:
+  # Mạng nội bộ: cắt hoàn toàn kết nối Internet (nền của Hướng 1 - Airlock)
+  fraud_internal:
+    driver: bridge
+    internal: true
+  # Mạng ra ngoài: để dành cho Dashboard và Alert Worker ở các chặng sau
+  fraud_external:
+    driver: bridge
+
+volumes:
+  # Giữ dữ liệu Kafka, MongoDB và Spark checkpoint không bị mất khi tắt/bật lại container
+  kafka_data:
+  mongo_data:
+  spark_ckpt_rf_v2:
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: ie212-kafka
+    networks:
+      - fraud_internal
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      # Dùng tên service "kafka" (không dùng localhost) để các container khác gọi tới
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    mem_limit: 900m
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    restart: unless-stopped
+
+  mongodb:
+    image: mongo:7
+    container_name: ie212-mongodb
+    networks:
+      - fraud_internal
+    # Giới hạn cache RAM của MongoDB cho vừa máy 16GB (WSL2 đang cấp ~7.5GB)
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.5"]
+    volumes:
+      - mongo_data:/data/db
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+  producer:
+    build:
+      context: .
+      dockerfile: services/producer/Dockerfile
+    image: ie212-producer:latest
+    # Đặt profile "demo" để producer chỉ chạy khi ta gọi, không tự chạy vô hạn lúc bật cụm
+    profiles: [ "demo" ]
+    networks:
+      - fraud_internal
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      # Gắn thư mục dataset từ máy host vào container ở chế độ chỉ đọc (:ro)
+      - ./dataset:/app/data:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INPUT_TOPIC: transactions_input
+      SEND_DELAY_SEC: "0.05"
+    mem_limit: 384m
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: services/dashboard/Dockerfile
+    image: ie212-dashboard:latest
+    container_name: ie212-dashboard
+    networks:
+      - fraud_internal
+      - fraud_external
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      MONGO_URI: mongodb://mongodb:27017
+      MONGO_DB_NAME: fraud_detection_db
+      MONGO_COLLECTION_NAME: transactions_log
+      ALLOW_DB_RESET: "false"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  consumer-rf-v2:
+    build:
+      context: .
+      dockerfile: services/consumer/Dockerfile
+    image: ie212-spark-consumer:latest
+    container_name: ie212-consumer-rf-v2
+    networks:
+      - fraud_internal
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    volumes:
+      - ./models/fraud_rf_v2:/app/model:ro
+      - ./models/threshold.json:/app/threshold.json:ro
+      - spark_ckpt_rf_v2:/app/checkpoint
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      INPUT_TOPIC: transactions_input
+      ALERT_TOPIC: fraud_alerts
+      MONGO_URI: mongodb://mongodb:27017
+      MODEL_VERSION: rf_v2
+      SPARK_DRIVER_MEMORY: 768m
+    cpus: "1.5"
+    mem_limit: 1280m
+    restart: unless-stopped
