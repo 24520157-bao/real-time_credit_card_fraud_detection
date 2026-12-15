@@ -1,7 +1,7 @@
 """Huấn luyện mô hình không giám sát Isolation Forest phát hiện Zero-day Fraud.
 
 Chạy từ thư mục gốc của repo:
-    python -m src.training.train_isolation_forest
+    python -m ml.train_isolation_forest
 """
 
 from __future__ import annotations
@@ -26,14 +26,12 @@ FEATURE_COLS = [f"V{i}" for i in range(1, 29)] + ["Amount"]
 KEY_COLS = ["Time", "Amount", "V1", "V2", "V3", "Class"]
 MODEL_VERSION = "hybrid_v3"
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def compute_anomaly_scores(pipe: Pipeline, X: np.ndarray) -> np.ndarray:
     """Tính điểm bất thường trong khoảng (0, 1]; điểm càng cao càng bất thường."""
-    scaler = pipe.named_steps["scaler"]
-    clf = pipe.named_steps["iforest"]
-    return -clf.score_samples(scaler.transform(X))
+    return -pipe.score_samples(X)
 
 
 def remove_test_leakage(credit_df: pd.DataFrame, test_df: pd.DataFrame) -> pd.DataFrame:

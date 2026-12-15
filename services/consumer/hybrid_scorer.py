@@ -8,9 +8,12 @@ FEATURE_COLS = [f"V{i}" for i in range(1, 29)] + ["Amount"]
 
 
 def _to_finite_float(val) -> float:
-    if val is None:
+    if val is None or isinstance(val, (bool, np.bool_)):
         return 0.0
-    f = float(val)
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
     return f if math.isfinite(f) else 0.0
 
 
@@ -27,7 +30,7 @@ class HybridScorer:
         if rows is None or len(rows) == 0:
             return np.empty(0, dtype=float)
 
-        if hasattr(rows, "columns"):
+        if hasattr(rows, "to_numpy"):
             X = rows[FEATURE_COLS].fillna(0.0).to_numpy(dtype=float)
             X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         else:
@@ -36,9 +39,7 @@ class HybridScorer:
                 dtype=float,
             )
 
-        scaler = self.pipe.named_steps["scaler"]
-        clf = self.pipe.named_steps["iforest"]
-        scores = -clf.score_samples(scaler.transform(X))
+        scores = -self.pipe.score_samples(X)
         return np.asarray(scores, dtype=float)
 
     def classify(self, fraud_score: float, anomaly_score: float) -> dict:
