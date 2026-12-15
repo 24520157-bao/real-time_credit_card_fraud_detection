@@ -8,7 +8,7 @@ WORKDIR /app
 COPY services/dashboard/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY services/dashboard/app.py services/dashboard/test_dashboard.py ./
+COPY services/dashboard/*.py ./
 
 EXPOSE 8501
 

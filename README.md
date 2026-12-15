@@ -1,66 +1,164 @@
 # Hệ thống Phát hiện Gian lận Thẻ Tín dụng Thời gian thực (IE212)
 
-Đồ án môn học **IE212 – Công nghệ Dữ liệu lớn (Big Data)** xây dựng hệ thống phát hiện gian lận giao dịch thẻ tín dụng theo thời gian thực (Real-time Credit Card Fraud Detection), kết hợp giữa huấn luyện mô hình học máy phân tán trên **Apache Spark** và xử lý luồng dữ liệu trực tuyến với **Apache Kafka**, **Spark Structured Streaming**, **MongoDB** và **Streamlit**.
+Đồ án môn học **IE212 – Công nghệ Dữ liệu lớn (Big Data)** xây dựng hệ thống phát hiện gian lận thẻ tín dụng thời gian thực chạy 100% local trên **Docker Compose**, kết hợp **Apache Kafka (KRaft)**, **Spark Structured Streaming** (Shadow Twin `rf_v2` + `hybrid_v3`), **Circuit Breaker** (`fallback-rule-worker`), **Airlock 2 mạng** (`alert-worker`), **MongoDB 7** và **Streamlit + Plotly Dashboard**.
 
 ---
 
-## 1. Bối cảnh
+## 1. Kiến trúc hệ thống (Airlock + Shadow Twin + Circuit Breaker)
 
-Cùng với sự bùng nổ của thương mại điện tử và thanh toán không tiền mặt, số lượng giao dịch thẻ tín dụng tăng trưởng nhanh chóng kéo theo rủi ro gian lận ngày càng phức tạp. Việc phát hiện kịp thời các giao dịch bất thường có ý nghĩa sống còn trong việc giảm thiểu thiệt hại tài chính và bảo vệ uy tín của các tổ chức tín dụng.
+```mermaid
+flowchart LR
+    subgraph EXT["Mang ngoai (fraud_external)"]
+        TG["Telegram / Discord"]
+        USER["Trinh duyet (127.0.0.1:8501)"]
+    end
 
-Tuy nhiên, bài toán phát hiện gian lận thẻ tín dụng đặt ra hai thách thức lớn:
-- **Dữ liệu mất cân bằng cực độ (Extreme Class Imbalance):** Tỷ lệ giao dịch gian lận chỉ chiếm khoảng **0.172%** trên tổng số giao dịch, khiến các mô hình phân loại thông thường dễ bỏ sót gian lận nếu chỉ tối ưu theo độ chính xác tổng thể (Accuracy).
-- **Yêu cầu xử lý thời gian thực (Real-time Processing):** Giao dịch cần được tiếp nhận, phân tích và cảnh báo gần như ngay lập tức với độ trễ thấp ngay khi phát sinh, thay vì chỉ kiểm tra hậu kiểm theo lô (batch).
+    subgraph INT["Mang cach ly Airlock (fraud_internal, khong Internet)"]
+        PROD["producer (profile demo)"]
+        KAFKA["kafka (KRaft 3.9.0)"]
+        RF["consumer-rf-v2 (Baseline RF)"]
+        HYB["consumer-hybrid-v3 (RF + IF + Heartbeat)"]
+        FB["fallback-rule-worker (Circuit Breaker)"]
+        MONGO["mongodb (transactions_log + service_heartbeats)"]
+    end
+
+    subgraph DMZ["Cong giao tiep 2 mang"]
+        ALERT["alert-worker (11 truong an toan)"]
+        DASH["dashboard (Streamlit + Plotly)"]
+    end
+
+    PROD -->|transactions_input| KAFKA
+    KAFKA --> RF
+    KAFKA --> HYB
+    KAFKA --> FB
+    RF -->|rf_v2| MONGO
+    HYB -->|hybrid_v3 + ALIVE| MONGO
+    HYB -->|fraud_alerts| KAFKA
+    FB -->|fallback_rules + DEGRADED_MODE| MONGO
+    FB -->|fraud_alerts| KAFKA
+    KAFKA -->|fraud_alerts| ALERT
+    ALERT -->|Khong V1..V28| TG
+    MONGO --> DASH
+    DASH --> USER
+```
+
+### Danh sách dịch vụ & định mức tài nguyên
+
+| Service | Container | Mạng | `cpus` / `mem_limit` | Vai trò |
+| :--- | :--- | :--- | :---: | :--- |
+| `kafka` | `ie212-kafka` | `fraud_internal` | — / `900m` | Broker Kafka KRaft 3.9.0 (`transactions_input`, `fraud_alerts`) |
+| `mongodb` | `ie212-mongodb` | `fraud_internal` | — / `768m` | Lưu `transactions_log` & `service_heartbeats` |
+| `consumer-rf-v2` | `ie212-consumer-rf-v2` | `fraud_internal` | `1.5` / `1280m` | Shadow Baseline (Random Forest thuần, không đẩy alert trùng) |
+| `consumer-hybrid-v3` | `ie212-consumer-hybrid-v3` | `fraud_internal` | `1.5` / `1280m` | Primary Hybrid (RF + Isolation Forest + heartbeat 3s) |
+| `fallback-rule-worker` | `ie212-fallback-rule-worker` | `fraud_internal` | — / `192m` | Circuit Breaker: giám sát heartbeat, tự bật `DEGRADED_MODE` |
+| `alert-worker` | `ie212-alert-worker` | `fraud_internal` + `fraud_external` | — / `192m` | Cổng Airlock đọc `fraud_alerts` (11 trường, lọc `V1..V28`) |
+| `dashboard` | `ie212-dashboard` | `fraud_internal` + `fraud_external` | — / `512m` | Giao diện Streamlit + Plotly (`127.0.0.1:8501`) |
+| `producer` | profile `demo` | `fraud_internal` | — / `384m` | Phát luồng giao dịch `demo` / `zeroday` / `loadtest` |
 
 ---
 
-## 2. Mục tiêu
+## 2. Cấu trúc thư mục
 
-1. **Huấn luyện và tối ưu mô hình học máy trên Big Data:**
-   - Tiền xử lý dữ liệu và xây dựng pipeline huấn luyện bằng **PySpark MLlib** (`StandardScaler`, `VectorAssembler`, `Pipeline`).
-   - Thử nghiệm và so sánh các mô hình phân loại: `LogisticRegression`, `RandomForestClassifier`, và `GBTClassifier` kết hợp xử lý mất cân bằng dữ liệu bằng trọng số (`weightCol`).
-   - Tinh chỉnh siêu tham số bằng `CrossValidator` tối ưu theo chỉ số **PR-AUC** và tìm ngưỡng phân loại tối ưu theo **F1-Score**, sau đó lưu trữ `PipelineModel` để tái sử dụng cho suy luận trực tuyến.
-2. **Xây dựng luồng xử lý dữ liệu thời gian thực (End-to-End Streaming Pipeline):**
-   - Giả lập luồng giao dịch trực tuyến gửi vào **Apache Kafka** (topic `transactions_input`).
-   - Sử dụng **Spark Structured Streaming** để đọc dữ liệu từ Kafka, tải `PipelineModel` đã huấn luyện để dự đoán gian lận theo thời gian thực, và lưu kết quả vào **MongoDB**.
-3. **Trực quan hóa và giám sát hệ thống:**
-   - Xây dựng **Dashboard thời gian thực** bằng **Streamlit** kết nối trực tiếp tới MongoDB để theo dõi lưu lượng giao dịch, tỷ lệ gian lận và cảnh báo các giao dịch bất thường.
-
----
-
-## 3. Công cụ và Công nghệ sử dụng
-
-| Nhóm công nghệ | Công cụ / Thư viện | Vai trò trong hệ thống |
-| :--- | :--- | :--- |
-| **Ngôn ngữ & Môi trường** | Python 3, Google Colab, Google Drive | Phát triển, thực thi notebook và lưu trữ mô hình, dữ liệu, tài nguyên |
-| **Xử lý Dữ liệu lớn & ML** | Apache Spark (`PySpark`), Spark MLlib, Spark Structured Streaming (`spark-sql-kafka-0-10`) | Huấn luyện mô hình phân tán và suy luận (inference) trên luồng dữ liệu thời gian thực |
-| **Message Broker** | Apache Kafka (Aiven Cloud với SSL/mTLS), `kafka-python` | Truyền tải và hàng đợi luồng sự kiện giao dịch thời gian thực |
-| **Cơ sở dữ liệu** | MongoDB, `pymongo`, `certifi` | Lưu trữ kết quả dự đoán giao dịch và phục vụ truy vấn cho Dashboard |
-| **Phân tích & Trực quan hóa** | `pandas`, `numpy`, `scikit-learn`, `matplotlib` | Xử lý dữ liệu phụ trợ, đánh giá mô hình (PR-AUC, ROC-AUC, F1-Score, 95% CI) và vẽ biểu đồ |
-| **Dashboard & Triển khai** | Streamlit, Cloudflare Tunnel (`cloudflared`) | Xây dựng giao diện giám sát trực tuyến và public Dashboard từ Google Colab |
+```text
+.
+├── docker-compose.yaml
+├── .env.example
+├── dataset/                    # Tập dữ liệu ULB creditcard.csv & test_stream.csv (không commit)
+├── models/                     # Mô hình Spark fraud_rf_v2/, isolation_forest.joblib, threshold.json
+├── ml/                         # Huấn luyện Hybrid / Zero-day offline (TV1)
+├── images/                     # Biểu đồ đánh giá & ảnh minh họa
+├── services/
+│   ├── producer/               # Kafka producer (app.py, Dockerfile, test_producer.py)
+│   ├── consumer/               # Spark Structured Streaming consumer (RF & Hybrid)
+│   ├── fallback_worker/        # Circuit Breaker heuristic thuần Python (DEGRADED_MODE)
+│   ├── alert_worker/           # Cổng Airlock 11 trường & notifier Telegram/Discord
+│   └── dashboard/              # Streamlit + Plotly + seed_mock_mongo.py
+├── 01_Train_Offline_Spark.ipynb
+├── 02_Spark_Streaming_Consumer.ipynb
+├── 03_Kafka_Transaction_Producer.ipynb
+└── 04_Streamlit_Dashboard.ipynb
+```
 
 ---
 
-## 4. Cấu trúc tài nguyên đồ án
+## 3. Hướng dẫn chạy nhanh (Quickstart)
 
-Thư mục đồ án trên Google Drive bao gồm các thành phần chính sau:
+1. **Chuẩn bị file biến môi trường** (tùy chọn cấu hình Telegram/Discord trong `.env`):
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+   Các biến trong `.env.example`:
+   - `ALERT_ENABLED`, `ALERT_INCLUDE_ZERODAY`, `ALERT_COOLDOWN_SEC`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `DISCORD_WEBHOOK_URL`
+   - `ALLOW_DB_RESET` (mặc định `false` để khóa nút xóa DB trên Dashboard)
+   - `HEARTBEAT_TIMEOUT_SEC` (mặc định `10` giây cho Circuit Breaker)
 
-- `01_Train_Offline_Spark.ipynb`: Khám phá dữ liệu, xây dựng pipeline, so sánh mô hình (`LR`, `RF`, `GBT`), tinh chỉnh siêu tham số và lưu `PipelineModel` (`models/fraud_rf_v2`).
-- `02_Spark_Streaming_Consumer.ipynb`: Spark Structured Streaming consumer đọc giao dịch từ Kafka, dự đoán gian lận bằng mô hình đã huấn luyện và ghi kết quả vào MongoDB.
-- `03_Kafka_Transaction_Producer.ipynb`: Kafka producer giả lập luồng giao dịch thẻ tín dụng gửi lên topic `transactions_input`.
-- `04_Streamlit_Dashboard.ipynb`: Khởi chạy giao diện giám sát thời gian thực bằng Streamlit và mở đường hầm truy cập qua `cloudflared`.
-- `aiven/`: Chứng chỉ SSL/TLS và cấu hình kết nối đến Aiven Kafka.
-- `dataset/`: Chứa tập dữ liệu giao dịch thẻ tín dụng.
-- `models/`: Lưu trữ các mô hình `PipelineModel` đã huấn luyện.
-- `images/`: Chứa các biểu đồ đánh giá và hình ảnh minh họa của đồ án.
+2. **Khởi động toàn cụm Docker:**
+   ```powershell
+   docker compose up -d
+   docker compose ps
+   ```
+
+3. **Mở Dashboard giám sát:** truy cập `http://127.0.0.1:8501`.
 
 ---
 
-## 5. Đường dẫn Tài nguyên
+## 4. Kịch bản Demo, Kiểm thử & Chaos Engineering
 
-- **Dataset (Kaggle – Credit Card Fraud Detection, ULB Machine Learning Group):**  
-  https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud  
-  *(Gồm 284,807 giao dịch thẻ tín dụng, trong đó có 492 giao dịch gian lận (~0.172%), với 28 đặc trưng ẩn danh PCA `V1`–`V28` cùng `Time`, `Amount` và nhãn `Class`.)*
+### Seed dữ liệu mẫu để kiểm thử UI (không cần chờ stream)
+```powershell
+docker compose exec -T dashboard python seed_mock_mongo.py --clean
+# Hoặc mô phỏng trạng thái DEGRADED_MODE:
+docker compose exec -T dashboard python seed_mock_mongo.py --clean --degraded
+```
 
-- **Thư mục Google Drive đồ án (IE212):**  
-  https://drive.google.com/drive/folders/1N5jGQZYkxwQY4Zq6nex98u6BmKyWruRT?usp=drive_link
+### Phát luồng giao dịch thật qua Kafka
+```powershell
+# Luồng demo chuẩn
+docker compose --profile demo run --rm producer python app.py --mode demo --total 100 --delay 0.2
+
+# Luồng tấn công Zero-day (bắt bởi Isolation Forest trên hybrid_v3)
+docker compose --profile demo run --rm producer python app.py --mode zeroday --total 20 --delay 0.4
+
+# Luồng tải cao
+docker compose --profile demo run --rm producer python app.py --mode loadtest --total 500 --delay 0.01
+```
+
+### Kiểm tra Airlock 2 chiều & Chaos Circuit Breaker
+```powershell
+# 1. Xác nhận mạng fraud_internal bị chặn Internet, alert-worker ra ngoài được
+docker compose exec -T consumer-hybrid-v3 python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=3)"
+docker compose exec -T fallback-rule-worker python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=3)"
+docker compose exec -T alert-worker python -c "import socket; s=socket.create_connection(('1.1.1.1', 443), timeout=3); s.close(); print('EXTERNAL_OK')"
+
+# 2. Diễn tập Chaos: ngắt consumer-hybrid-v3 giữa luồng và bật lại
+docker stop ie212-consumer-hybrid-v3
+docker start ie212-consumer-hybrid-v3
+```
+
+### Chạy toàn bộ unit tests trong container
+```powershell
+docker compose exec -T dashboard python test_dashboard.py
+docker compose exec -T fallback-rule-worker python test_fallback_worker.py
+docker compose exec -T alert-worker python test_alert_worker.py
+docker compose exec -T alert-worker python test_notifier.py
+docker compose exec -T consumer-rf-v2 python test_consumer.py
+docker compose exec -T consumer-hybrid-v3 python test_consumer.py
+docker compose exec -T consumer-hybrid-v3 python test_hybrid_scorer.py
+docker compose --profile demo run --rm producer python test_producer.py
+```
+
+---
+
+## 5. Kết quả & Hình ảnh minh họa
+
+- `images/pr_curve.png`: Đường cong PR-AUC đánh giá mô hình offline `fraud_rf_v2`.
+- `images/load_test_latency.png`: Biểu đồ độ trễ khi tải thử luồng giao dịch.
+- `images/hybrid_comparison.png`: Biểu đồ đối chiếu hiệu năng mô hình `rf_v2` và `hybrid_v3` trên dữ liệu Zero-day.
+<!-- TODO(TEAM-DEMO): Bổ sung ảnh chụp Dashboard Hybrid + DEGRADED_MODE và thông báo Telegram/Discord sau Demo Checklist. -->
+
+---
+
+## 6. Nguồn dữ liệu & Tài nguyên gốc
+
+- **Dataset (Kaggle – ULB Credit Card Fraud Detection):** https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud *(284,807 giao dịch, ~0.172% fraud, 28 đặc trưng PCA `V1`–`V28`, `Time`, `Amount`, `Class`)*.
+- **Thư mục Google Drive đồ án:** https://drive.google.com/drive/folders/1N5jGQZYkxwQY4Zq6nex98u6BmKyWruRT?usp=drive_link
