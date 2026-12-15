@@ -8,15 +8,15 @@
 
 ## 1. Trạng thái tổng quan
 
-- **Vị trí hiện tại:** Hoàn thành **Chặng 1 (100%)** + **Chặng 2 (100%)** — chuẩn bị sang **Chặng 3 (Airlock hoàn chỉnh + khung `alert-worker`)**.
-- **Tiến độ tổng thể:** ~50% (5/10 cột mốc chính).
+- **Vị trí hiện tại:** Hoàn thành **Chặng 1 + Chặng 2 + Chặng 3 (100%)** — chuẩn bị sang **Chặng 4 (Shadow Twin Deployment)**.
+- **Tiến độ tổng thể:** ~60% (6/10 cột mốc chính).
 
 | Chặng | Nội dung | Trạng thái | Tóm tắt kết quả |
 | :---: | :--- | :---: | :--- |
 | **Chặng 1** | Hạ tầng nền (`kafka` KRaft + `mongodb`) & khung mạng **Airlock** | ✅ Hoàn thành | Cả 2 container lên `healthy`; test thông mạch Kafka/MongoDB xong; xác nhận `fraud_internal` chặn Internet (`Network is unreachable`). |
 | **Chặng 2** | Đóng gói 3 ứng dụng Python từ 4 Notebook (`producer`, `dashboard`, `consumer-rf-v2`) | ✅ Hoàn thành (3/3) | Đã xong `producer` (2.1), `dashboard` tại `http://localhost:8501` (2.2) và `consumer-rf-v2` Spark 4.0.5 (2.3) xử lý 100/100 giao dịch end-to-end. |
-| **Chặng 3** | **Hướng 1 (Airlock hoàn chỉnh)** + khung `alert-worker` | ⏳ Chưa làm *(Tiếp theo)* | Đã kiểm chứng `consumer-rf-v2` và `mongodb` bị chặn Internet; còn dựng cổng kiểm dịch `alert-worker` nối 2 mạng đọc `fraud_alerts`. |
-| **Chặng 4** | **Hướng 2 (Shadow Twin Deployment)** | ⏳ Chưa làm | Chạy song song `consumer-rf-v2` và `consumer-hybrid-v3` từ 1 image Spark với `cpus`/`mem_limit` ngang nhau + Dashboard đối chiếu 2 model. |
+| **Chặng 3** | **Hướng 1 (Airlock hoàn chỉnh)** + khung `alert-worker` | ✅ Hoàn thành | Đã dựng `alert-worker` nối 2 mạng đọc `fraud_alerts` (lọc cứng 7 trường, không `V1..V28`), `test_alert_worker.py` PASS, `LAG=0` và kiểm chứng Airlock 2 chiều thành công. |
+| **Chặng 4** | **Hướng 2 (Shadow Twin Deployment)** | ⏳ Chưa làm *(Tiếp theo)* | Chạy song song `consumer-rf-v2` và `consumer-hybrid-v3` từ 1 image Spark với `cpus`/`mem_limit` ngang nhau + Dashboard đối chiếu 2 model. |
 | **Chặng 5** | **Hướng 3 (Chaos + Circuit Breaker)** & Diễn tập Demo | ⏳ Chưa làm | Tạo `fallback-rule-worker` giám sát heartbeat (`DEGRADED_MODE`) + chạy đủ 3 bài test Checklist mục 6 (`docker stop/start`). |
 
 ---
@@ -33,12 +33,12 @@
 - [x] **Bước 2.2 (`dashboard`):** Tạo `services/dashboard/{app.py, Dockerfile, requirements.txt, test_dashboard.py}`, thêm service `dashboard` nối 2 mạng `fraud_internal` + `fraud_external`, mở cổng `8501`, chỉ bật `tlsCAFile` khi URI là `mongodb+srv://`/TLS, khóa nút xóa DB sau `ALLOW_DB_RESET=true` + checkbox xác nhận, dùng `@st.fragment(run_every=2)` và lọc `model_version`; kiểm chứng `ie212-dashboard` `healthy`, `test_dashboard.py` PASS, kết nối `mongodb:27017` và `http://localhost:8501/_stcore/health` trả `ok`.
 - [x] **Bước 2.3 (`consumer-rf-v2`):** Tạo `services/consumer/{app.py, Dockerfile, requirements.txt, test_consumer.py}`, bake sẵn 11 JAR Kafka (`spark-sql-kafka-0-10_2.13:4.0.5`), gắn volume `spark_ckpt_rf_v2`, dùng `RawLocalFileSystem` (tránh lỗi `.crc` do CRLF Windows Git), khóa ghép `(transaction_id, model_version)`, tái sử dụng `MongoClient`/`KafkaProducer`, chặn poison pill (`NULL`/`NaN`); kiểm chứng `test_consumer.py` PASS, xử lý 100/100 giao dịch (`11 FRAUD`), `fraud_alerts` không rò `V1..V28`, `POISON-1` bị bỏ qua (`restarts=0`), và chặn Internet trong `fraud_internal`.
 
-### Chặng 3 — Hướng 1: Airlock hoàn chỉnh + Khung `alert-worker` (`⏳ Chưa làm — *Bước tiếp theo*`)
+### Chặng 3 — Hướng 1: Airlock hoàn chỉnh + Khung `alert-worker` (`✅ Hoàn thành`)
 - [x] Test chứng minh kết nối ra Internet từ bên trong `consumer-rf-v2` và `mongodb` đều thất bại (bị chặn bởi `internal: true`).
-- [ ] Dựng container `alert-worker` nằm giữa `fraud_internal` và `fraud_external`, chỉ đọc topic `fraud_alerts` (đã lọc sạch `V1..V28`) — dùng stub in log trước, chờ ghép code gửi Telegram/Discord chống spam từ `TEAM-ALERT`.
+- [x] Dựng `services/alert_worker/{app.py, Dockerfile, requirements.txt, test_alert_worker.py}` nối 2 mạng `fraud_internal` + `fraud_external`, chỉ đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn (loại bỏ mọi `V1..V28`/trường lạ), chống trùng theo `(transaction_id, model_version)`, commit offset thủ công sau khi `send_alert` thành công và đặt sẵn `# TODO(TEAM-ALERT)` chờ ghép Telegram/Discord webhook. Kiểm chứng: `ie212-alert-worker` `healthy`, `test_alert_worker.py` PASS, xử lý sạch 13 cảnh báo tồn + 13 cảnh báo mới end-to-end (`LAG=0`), và kiểm chứng Airlock 2 chiều (`consumer-rf-v2` bị chặn `1.1.1.1:443`, `alert-worker` ra ngoài `EXTERNAL_OK`).
 
-### Chặng 4 — Hướng 2: Shadow Twin Deployment (`⏳ Chưa làm`)
-- [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách `KAFKA_GROUP_ID` và volume checkpoint — chạy bản chờ (stub) trước rồi thay model thật của `TEAM-HYBRID`.
+### Chặng 4 — Hướng 2: Shadow Twin Deployment (`⏳ Chưa làm — *Bước tiếp theo*`)
+- [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách volume checkpoint (`CHECKPOINT_DIR`) — chạy bản chờ (stub) trước rồi thay model thật của `TEAM-HYBRID`.
 - [ ] Nâng cấp `dashboard` hiển thị song song số ca bắt được, Precision/Recall và độ trễ trung bình giữa `rf_v2` và `hybrid_v3`.
 
 ### Chặng 5 — Hướng 3: Chaos Engineering + Circuit Breaker & Diễn tập Demo (`⏳ Chưa làm`)
@@ -50,13 +50,14 @@
 ## 3. Hiện trạng File, Container & Image thực tế
 
 - **Các file Docker đã tạo:**
-  - `docker-compose.yaml` (`fraud_internal`, `fraud_external`, `kafka_data`, `mongo_data`, `spark_ckpt_rf_v2`, `kafka`, `mongodb`, `producer`, `dashboard`, `consumer-rf-v2`)
+  - `docker-compose.yaml` (`fraud_internal`, `fraud_external`, `kafka_data`, `mongo_data`, `spark_ckpt_rf_v2`, `kafka`, `mongodb`, `producer`, `dashboard`, `consumer-rf-v2`, `alert-worker`)
   - `.dockerignore` (loại trừ `.git`, `*.ipynb`, `*.md`, `dataset/`, `aiven/`, `images/`, `models/`, `__pycache__/`, `*.pyc`, `.env`, `.venv/`, `.idea/`)
   - `services/producer/app.py`, `services/producer/Dockerfile`, `services/producer/requirements.txt`, `services/producer/test_producer.py`
   - `services/dashboard/app.py`, `services/dashboard/Dockerfile`, `services/dashboard/requirements.txt`, `services/dashboard/test_dashboard.py`
   - `services/consumer/app.py`, `services/consumer/Dockerfile`, `services/consumer/requirements.txt`, `services/consumer/test_consumer.py`
-- **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `127.0.0.1:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`).
-- **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`219 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`).
+  - `services/alert_worker/app.py`, `services/alert_worker/Dockerfile`, `services/alert_worker/requirements.txt`, `services/alert_worker/test_alert_worker.py`
+- **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `127.0.0.1:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`), `ie212-alert-worker` (`Up ... (healthy)`).
+- **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`219 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`), `ie212-alert-worker:latest` (`219 MB`).
 - **Tài nguyên gốc được giữ nguyên:** 4 notebook `.ipynb`, `models/fraud_rf_v2` (Spark `4.0.5`), `models/threshold.json` (đọc động lúc khởi động), `dataset/test_stream.csv`, `aiven/`.
 
 ---
@@ -72,7 +73,7 @@ Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
 ### Quy ước gọn cho từng phần ghép
 
 1. **`TEAM-ALERT` (Telegram / Discord chống spam) — không cần giao kèo trước:**
-   - Ở Chặng 3, mình dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts` và gọi hàm stub `send_alert(alert)`. Khi bạn đó gửi code, chỉ cần chép logic gửi Telegram/Discord + cooldown vào đúng hàm đó.
+   - Ở Chặng 3, đã dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn và gọi hàm stub `send_alert(alert)` có gắn `# TODO(TEAM-ALERT)`. Khi bạn đó gửi code, chỉ cần chép logic gửi Telegram/Discord + cooldown vào đúng hàm đó.
    - Reference payload nội bộ trên `fraud_alerts` (7 trường an toàn, **không có `V1..V28`**): `transaction_id`, `run_id`, `amount`, `fraud_score`, `risk_level`, `model_version`, `event_timestamp`.
 
 2. **`TEAM-HYBRID` (Mô hình Hybrid RF + Isolation Forest) — chỉ cần hỏi trước 1 câu:**
@@ -119,12 +120,17 @@ docker compose logs --tail 30 kafka
 # Chạy producer gửi 100 giao dịch demo rồi tự xóa container tạm
 docker compose --profile demo run --rm producer
 
-# Kiểm tra kết nối Internet từ trong mạng Airlock (phải báo BI_CHAN_AIRLOCK)
+# Kiểm tra kết nối Internet từ trong mạng Airlock (phải báo BI_CHAN_AIRLOCK) và tại alert-worker (EXTERNAL_OK)
 docker compose exec mongodb bash -c "timeout 3 bash -c '</dev/tcp/1.1.1.1/443' && echo CO_MANG || echo BI_CHAN_AIRLOCK"
+docker compose exec -T alert-worker python -c "import socket; s=socket.create_connection(('1.1.1.1', 443), timeout=3); s.close(); print('EXTERNAL_OK')"
+
+# Kiểm tra lag consumer group của alert-worker
+docker compose exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group alert-worker-v1
 
 # Chạy self-check unit test trong container
 docker compose exec -T dashboard python test_dashboard.py
 docker compose exec -T consumer-rf-v2 python test_consumer.py
+docker compose exec -T alert-worker python test_alert_worker.py
 docker compose --profile demo run --rm producer python test_producer.py
 
 # Tạm dừng cụm khi nghỉ (giữ nguyên dữ liệu MongoDB/Kafka/Checkpoint)

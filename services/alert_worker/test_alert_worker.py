@@ -1,0 +1,59 @@
+from collections import OrderedDict
+import json
+
+from app import ALLOWED_FIELDS, mark_seen, parse_alert
+
+# 1. Strips V1..V28 and arbitrary extra fields, keeping exact 7 ALLOWED_FIELDS
+dirty = json.dumps(
+    {
+        "transaction_id": "TX-1",
+        "run_id": "demo-1",
+        "amount": 125.5,
+        "fraud_score": 0.91,
+        "risk_level": "HIGH",
+        "model_version": "rf_v2",
+        "event_timestamp": 1700000000.0,
+        "V1": -1.23,
+        "V14": -4.56,
+        "V28": 0.78,
+        "extra_secret": "leak",
+    }
+).encode("utf-8")
+parsed = parse_alert(dirty)
+assert parsed is not None
+assert tuple(parsed.keys()) == ALLOWED_FIELDS
+assert not any(k.startswith("V") for k in parsed)
+
+# 2. Rejects None, malformed bytes/JSON, non-dict JSON, blank transaction_id, and NaN/Inf/bool
+assert parse_alert(None) is None
+assert parse_alert(b"\xff\xfe") is None
+assert parse_alert(b"{bad json") is None
+assert parse_alert(b"[1, 2]") is None
+assert parse_alert(json.dumps({"transaction_id": "   ", "amount": 10.0, "fraud_score": 0.9}).encode()) is None
+assert parse_alert(json.dumps({"amount": 10.0, "fraud_score": 0.9}).encode()) is None
+assert parse_alert(json.dumps({"transaction_id": "TX-2", "amount": True, "fraud_score": 0.9}).encode()) is None
+assert parse_alert(b'{"transaction_id": "TX-2", "amount": NaN, "fraud_score": 0.9}') is None
+assert parse_alert(b'{"transaction_id": "TX-2", "amount": 10.0, "fraud_score": Infinity}') is None
+
+# 3. Handles missing/non-finite event_timestamp and defaults missing metadata
+partial = parse_alert(b'{"transaction_id": "TX-3", "amount": 42, "fraud_score": 0.65, "event_timestamp": NaN}')
+assert partial == {
+    "transaction_id": "TX-3",
+    "run_id": "unknown",
+    "amount": 42.0,
+    "fraud_score": 0.65,
+    "risk_level": "MEDIUM",
+    "model_version": "unknown",
+    "event_timestamp": None,
+}
+
+# 4. Dedup distinguishes model_version and evicts oldest beyond max_size while keeping refreshed keys
+seen: OrderedDict = OrderedDict()
+mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)
+mark_seen(seen, ("TX-1", "hybrid_v3"), max_size=2)
+assert ("TX-1", "rf_v2") in seen and ("TX-1", "hybrid_v3") in seen
+mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)  # refresh ("TX-1", "rf_v2")
+mark_seen(seen, ("TX-2", "rf_v2"), max_size=2)  # should evict ("TX-1", "hybrid_v3")
+assert list(seen.keys()) == [("TX-1", "rf_v2"), ("TX-2", "rf_v2")]
+
+print("test_alert_worker.py: ALL PASSED")

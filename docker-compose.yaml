@@ -141,3 +141,30 @@ services:
     cpus: "1.5"
     mem_limit: 1280m
     restart: unless-stopped
+
+  alert-worker:
+    build:
+      context: .
+      dockerfile: services/alert_worker/Dockerfile
+    image: ie212-alert-worker:latest
+    container_name: ie212-alert-worker
+    # shortcut: topic-level isolation (fraud_alerts only) is enforced in app code, not Kafka ACLs; enable SASL/ACLs or a DMZ broker for production.
+    networks:
+      - fraud_internal
+      - fraud_external
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ALERT_TOPIC: fraud_alerts
+      KAFKA_GROUP_ID: alert-worker-v1
+      AUTO_OFFSET_RESET: earliest
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
