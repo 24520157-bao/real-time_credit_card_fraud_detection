@@ -1,7 +1,9 @@
 from collections import OrderedDict
 import json
 
-from app import ALLOWED_FIELDS, mark_seen, parse_alert
+from kafka.structs import OffsetAndMetadata
+
+from app import ALLOWED_FIELDS, mark_seen, parse_alert, send_alerts
 
 # 1. Strips V1..V28 and arbitrary extra fields, keeping exact 7 ALLOWED_FIELDS
 dirty = json.dumps(
@@ -24,18 +26,20 @@ assert parsed is not None
 assert tuple(parsed.keys()) == ALLOWED_FIELDS
 assert not any(k.startswith("V") for k in parsed)
 
-# 2. Rejects None, malformed bytes/JSON, non-dict JSON, blank transaction_id, and NaN/Inf/bool
+# 2. Rejects None, malformed bytes/JSON, non-dict JSON, blank/nested transaction_id, and NaN/Inf/bool
 assert parse_alert(None) is None
 assert parse_alert(b"\xff\xfe") is None
 assert parse_alert(b"{bad json") is None
 assert parse_alert(b"[1, 2]") is None
 assert parse_alert(json.dumps({"transaction_id": "   ", "amount": 10.0, "fraud_score": 0.9}).encode()) is None
 assert parse_alert(json.dumps({"amount": 10.0, "fraud_score": 0.9}).encode()) is None
+assert parse_alert(json.dumps({"transaction_id": {"V1": -5}, "amount": 10.0, "fraud_score": 0.9}).encode()) is None
+assert parse_alert(json.dumps({"transaction_id": ["TX-1"], "amount": 10.0, "fraud_score": 0.9}).encode()) is None
 assert parse_alert(json.dumps({"transaction_id": "TX-2", "amount": True, "fraud_score": 0.9}).encode()) is None
 assert parse_alert(b'{"transaction_id": "TX-2", "amount": NaN, "fraud_score": 0.9}') is None
 assert parse_alert(b'{"transaction_id": "TX-2", "amount": 10.0, "fraud_score": Infinity}') is None
 
-# 3. Handles missing/non-finite event_timestamp and defaults missing metadata
+# 3. Handles missing/non-finite event_timestamp and nested/missing optional metadata safely
 partial = parse_alert(b'{"transaction_id": "TX-3", "amount": 42, "fraud_score": 0.65, "event_timestamp": NaN}')
 assert partial == {
     "transaction_id": "TX-3",
@@ -47,6 +51,21 @@ assert partial == {
     "event_timestamp": None,
 }
 
+nested_meta = parse_alert(
+    json.dumps(
+        {
+            "transaction_id": "TX-4",
+            "run_id": {"V2": 1},
+            "risk_level": ["HIGH"],
+            "model_version": {"bad": 1},
+            "amount": 10.0,
+            "fraud_score": 0.9,
+        }
+    ).encode()
+)
+assert nested_meta is not None
+assert nested_meta["run_id"] == "unknown" and nested_meta["risk_level"] == "MEDIUM" and nested_meta["model_version"] == "unknown"
+
 # 4. Dedup distinguishes model_version and evicts oldest beyond max_size while keeping refreshed keys
 seen: OrderedDict = OrderedDict()
 mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)
@@ -55,5 +74,10 @@ assert ("TX-1", "rf_v2") in seen and ("TX-1", "hybrid_v3") in seen
 mark_seen(seen, ("TX-1", "rf_v2"), max_size=2)  # refresh ("TX-1", "rf_v2")
 mark_seen(seen, ("TX-2", "rf_v2"), max_size=2)  # should evict ("TX-1", "hybrid_v3")
 assert list(seen.keys()) == [("TX-1", "rf_v2"), ("TX-2", "rf_v2")]
+
+# 5. OffsetAndMetadata 3-arg signature (kafka-python 2.2+ compat) and batch stub send_alerts
+om = OffsetAndMetadata(1, "", -1)
+assert om.offset == 1 and om.leader_epoch == -1
+assert send_alerts([parsed]) is True
 
 print("test_alert_worker.py: ALL PASSED")

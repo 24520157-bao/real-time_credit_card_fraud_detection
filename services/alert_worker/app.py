@@ -30,6 +30,13 @@ def _finite_num(val) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _safe_str(val) -> str | None:
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return None
+    s = str(val).strip()
+    return s or None
+
+
 def parse_alert(raw: bytes | None) -> dict | None:
     """Airlock trust-boundary sanitizer: validate payload and keep only the 7 safe fields."""
     if raw is None:
@@ -41,11 +48,8 @@ def parse_alert(raw: bytes | None) -> dict | None:
     if not isinstance(data, dict):
         return None
 
-    raw_tx = data.get("transaction_id")
-    if raw_tx is None or isinstance(raw_tx, bool):
-        return None
-    tx_id = str(raw_tx).strip()
-    if not tx_id:
+    tx_id = _safe_str(data.get("transaction_id"))
+    if tx_id is None:
         return None
 
     amount = _finite_num(data.get("amount"))
@@ -55,11 +59,11 @@ def parse_alert(raw: bytes | None) -> dict | None:
 
     return {
         "transaction_id": tx_id,
-        "run_id": str(data.get("run_id") or "").strip() or "unknown",
+        "run_id": _safe_str(data.get("run_id")) or "unknown",
         "amount": amount,
         "fraud_score": fraud_score,
-        "risk_level": str(data.get("risk_level") or "").strip() or "MEDIUM",
-        "model_version": str(data.get("model_version") or "").strip() or "unknown",
+        "risk_level": _safe_str(data.get("risk_level")) or "MEDIUM",
+        "model_version": _safe_str(data.get("model_version")) or "unknown",
         "event_timestamp": _finite_num(data.get("event_timestamp")),
     }
 
@@ -72,14 +76,17 @@ def mark_seen(seen: OrderedDict, key: tuple[str, str], max_size: int = 5000) -> 
         seen.popitem(last=False)
 
 
-def send_alert(alert: dict) -> bool:
-    # TODO(TEAM-ALERT): Thay phần in log này bằng gọi Telegram/Discord webhook + cooldown chống spam.
-    print(
-        f"[alert-worker][{alert['risk_level']}][{alert['model_version']}] "
-        f"tx={alert['transaction_id']} run={alert['run_id']} "
-        f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}",
-        flush=True,
-    )
+def send_alerts(alerts: list[dict]) -> bool:
+    """Gửi theo batch. Trả True nếu đã gửi hoặc chủ động bỏ qua (cooldown / ALERT_ENABLED=false);
+    chỉ trả False (hoặc raise) khi gặp lỗi tạm thời cần retry."""
+    # TODO(TEAM-ALERT): Thay stub này bằng AlertNotifier.notify_batch(alerts) (Telegram/Discord + cooldown).
+    for alert in alerts:
+        print(
+            f"[alert-worker][{alert['risk_level']}][{alert['model_version']}] "
+            f"tx={alert['transaction_id']} run={alert['run_id']} "
+            f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}",
+            flush=True,
+        )
     return True
 
 
@@ -121,47 +128,70 @@ def main():
     signal.signal(signal.SIGINT, _handle_signal)
 
     seen: OrderedDict[tuple[str, str], None] = OrderedDict()
+    backoff = 1
 
     try:
         while not stopping:
             records = consumer.poll(timeout_ms=1000)
-            failed = False
+            if not records:
+                continue
+
+            batch_alerts: list[dict] = []
+            batch_keys: list[tuple[str, str]] = []
+            batch_key_set: set[tuple[str, str]] = set()
+            first_offsets: dict = {}
+            last_offsets: dict = {}
+
             for tp, msgs in records.items():
-                last_ok_offset = None
                 for msg in msgs:
                     if stopping:
                         consumer.seek(tp, msg.offset)
                         break
+                    first_offsets.setdefault(tp, msg.offset)
                     alert = parse_alert(msg.value)
                     if alert is None:
                         print(
                             f"[alert-worker][WARN] Skipping invalid message partition={tp.partition} offset={msg.offset}",
                             flush=True,
                         )
-                        last_ok_offset = msg.offset
+                        last_offsets[tp] = msg.offset
                         continue
                     key = (alert["transaction_id"], alert["model_version"])
-                    if key in seen:
-                        seen.move_to_end(key)
-                        last_ok_offset = msg.offset
+                    if key in seen or key in batch_key_set:
+                        if key in seen:
+                            seen.move_to_end(key)
+                        last_offsets[tp] = msg.offset
                         continue
-                    try:
-                        ok = send_alert(alert)
-                    except Exception as exc:
-                        print(f"[alert-worker][ERROR] Failed sending alert: {exc}", flush=True)
-                        ok = False
-                    if not ok:
-                        consumer.seek(tp, msg.offset)
-                        failed = True
-                        break
+                    batch_alerts.append(alert)
+                    batch_keys.append(key)
+                    batch_key_set.add(key)
+                    last_offsets[tp] = msg.offset
+
+            ok = True
+            if batch_alerts:
+                try:
+                    ok = bool(send_alerts(batch_alerts))
+                except Exception as exc:
+                    # Chỉ in tên lớp ngoại lệ để không lộ token/webhook URL ra log
+                    print(f"[alert-worker][ERROR] send_alerts failed ({type(exc).__name__})", flush=True)
+                    ok = False
+
+            if ok:
+                for key in batch_keys:
                     mark_seen(seen, key, max_seen)
-                    last_ok_offset = msg.offset
-
-                if last_ok_offset is not None:
-                    consumer.commit(offsets={tp: OffsetAndMetadata(last_ok_offset + 1, "")})
-
-            if failed and not stopping:
-                time.sleep(1)
+                if last_offsets:
+                    consumer.commit(
+                        offsets={tp: OffsetAndMetadata(off + 1, "", -1) for tp, off in last_offsets.items()}
+                    )
+                backoff = 1
+            else:
+                for tp, off in first_offsets.items():
+                    consumer.seek(tp, off)
+                for _ in range(backoff):
+                    if stopping:
+                        break
+                    time.sleep(1)
+                backoff = min(backoff * 2, 30)
     finally:
         try:
             os.remove(READY_FILE)

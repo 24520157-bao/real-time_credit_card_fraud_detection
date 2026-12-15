@@ -35,7 +35,7 @@
 
 ### Chặng 3 — Hướng 1: Airlock hoàn chỉnh + Khung `alert-worker` (`✅ Hoàn thành`)
 - [x] Test chứng minh kết nối ra Internet từ bên trong `consumer-rf-v2` và `mongodb` đều thất bại (bị chặn bởi `internal: true`).
-- [x] Dựng `services/alert_worker/{app.py, Dockerfile, requirements.txt, test_alert_worker.py}` nối 2 mạng `fraud_internal` + `fraud_external`, chỉ đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn (loại bỏ mọi `V1..V28`/trường lạ), chống trùng theo `(transaction_id, model_version)`, commit offset thủ công sau khi `send_alert` thành công và đặt sẵn `# TODO(TEAM-ALERT)` chờ ghép Telegram/Discord webhook. Kiểm chứng: `ie212-alert-worker` `healthy`, `test_alert_worker.py` PASS, xử lý sạch 13 cảnh báo tồn + 13 cảnh báo mới end-to-end (`LAG=0`), và kiểm chứng Airlock 2 chiều (`consumer-rf-v2` bị chặn `1.1.1.1:443`, `alert-worker` ra ngoài `EXTERNAL_OK`).
+- [x] Dựng `services/alert_worker/{app.py, Dockerfile, requirements.txt, test_alert_worker.py}` nối 2 mạng `fraud_internal` + `fraud_external`, chỉ đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn (loại bỏ mọi `V1..V28`/trường lạ), chống trùng theo `(transaction_id, model_version)`, commit offset thủ công sau khi `send_alerts(alerts)` thành công và đặt sẵn `# TODO(TEAM-ALERT)` chờ ghép Telegram/Discord webhook. Kiểm chứng: `ie212-alert-worker` `healthy`, `test_alert_worker.py` PASS, xử lý sạch 13 cảnh báo tồn + 13 cảnh báo mới end-to-end (`LAG=0`), và kiểm chứng Airlock 2 chiều (`consumer-rf-v2` bị chặn `1.1.1.1:443`, `alert-worker` ra ngoài `EXTERNAL_OK`).
 
 ### Chặng 4 — Hướng 2: Shadow Twin Deployment (`⏳ Chưa làm — *Bước tiếp theo*`)
 - [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách volume checkpoint (`CHECKPOINT_DIR`) — chạy bản chờ (stub) trước rồi thay model thật của `TEAM-HYBRID`.
@@ -73,7 +73,7 @@ Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
 ### Quy ước gọn cho từng phần ghép
 
 1. **`TEAM-ALERT` (Telegram / Discord chống spam) — không cần giao kèo trước:**
-   - Ở Chặng 3, đã dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn và gọi hàm stub `send_alert(alert)` có gắn `# TODO(TEAM-ALERT)`. Khi bạn đó gửi code, chỉ cần chép logic gửi Telegram/Discord + cooldown vào đúng hàm đó.
+   - Ở Chặng 3, đã dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts`, lọc cứng 7 trường an toàn và gọi hàm stub theo batch `send_alerts(alerts)` có gắn `# TODO(TEAM-ALERT)`. Khi bạn đó gửi code, chỉ cần ghép `AlertNotifier.notify_batch(alerts)` (hỗ trợ Top 5 + cooldown) vào đúng hàm đó.
    - Reference payload nội bộ trên `fraud_alerts` (7 trường an toàn, **không có `V1..V28`**): `transaction_id`, `run_id`, `amount`, `fraud_score`, `risk_level`, `model_version`, `event_timestamp`.
 
 2. **`TEAM-HYBRID` (Mô hình Hybrid RF + Isolation Forest) — chỉ cần hỏi trước 1 câu:**
