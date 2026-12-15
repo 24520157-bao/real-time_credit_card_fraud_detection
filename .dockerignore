@@ -1,0 +1,12 @@
+.git
+*.ipynb
+*.md
+dataset/
+aiven/
+images/
+models/
+__pycache__/
+*.pyc
+.env
+.venv/
+.idea/

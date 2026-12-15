@@ -1,0 +1,139 @@
+# Tiến độ Đóng gói & Nâng cấp Kiến trúc Docker — Đồ án IE212
+
+> **Đề tài:** Hệ thống Phát hiện Gian lận Thẻ Tín dụng Thời gian thực (Real-time Credit Card Fraud Detection)  
+> **Cập nhật lần cuối:** 2026-12-15  
+> **Phạm vi phụ trách:** Chuyển đổi từ Google Colab sang cụm Docker Compose tích hợp **Airlock** (cách ly mạng), **Shadow Twin** (chạy song song 2 mô hình) và **Chaos + Circuit Breaker** (chịu lỗi).
+
+---
+
+## 1. Trạng thái tổng quan
+
+- **Vị trí hiện tại:** Hoàn thành **Chặng 1 (100%)** + **Chặng 2 (100%)** — chuẩn bị sang **Chặng 3 (Airlock hoàn chỉnh + khung `alert-worker`)**.
+- **Tiến độ tổng thể:** ~50% (5/10 cột mốc chính).
+
+| Chặng | Nội dung | Trạng thái | Tóm tắt kết quả |
+| :---: | :--- | :---: | :--- |
+| **Chặng 1** | Hạ tầng nền (`kafka` KRaft + `mongodb`) & khung mạng **Airlock** | ✅ Hoàn thành | Cả 2 container lên `healthy`; test thông mạch Kafka/MongoDB xong; xác nhận `fraud_internal` chặn Internet (`Network is unreachable`). |
+| **Chặng 2** | Đóng gói 3 ứng dụng Python từ 4 Notebook (`producer`, `dashboard`, `consumer-rf-v2`) | ✅ Hoàn thành (3/3) | Đã xong `producer` (2.1), `dashboard` tại `http://localhost:8501` (2.2) và `consumer-rf-v2` Spark 4.0.5 (2.3) xử lý 100/100 giao dịch end-to-end. |
+| **Chặng 3** | **Hướng 1 (Airlock hoàn chỉnh)** + khung `alert-worker` | ⏳ Chưa làm *(Tiếp theo)* | Đã kiểm chứng `consumer-rf-v2` và `mongodb` bị chặn Internet; còn dựng cổng kiểm dịch `alert-worker` nối 2 mạng đọc `fraud_alerts`. |
+| **Chặng 4** | **Hướng 2 (Shadow Twin Deployment)** | ⏳ Chưa làm | Chạy song song `consumer-rf-v2` và `consumer-hybrid-v3` từ 1 image Spark với `cpus`/`mem_limit` ngang nhau + Dashboard đối chiếu 2 model. |
+| **Chặng 5** | **Hướng 3 (Chaos + Circuit Breaker)** & Diễn tập Demo | ⏳ Chưa làm | Tạo `fallback-rule-worker` giám sát heartbeat (`DEGRADED_MODE`) + chạy đủ 3 bài test Checklist mục 6 (`docker stop/start`). |
+
+---
+
+## 2. Chi tiết 5 Chặng (Checklist)
+
+### Chặng 1 — Hạ tầng nền & Khung Airlock (`✅ Hoàn thành`)
+- [x] Cài WSL2 + Docker Desktop trên Windows 11.
+- [x] **Bước 1.1:** Tạo `docker-compose.yaml` khai báo 2 mạng `fraud_internal` (`internal: true`) + `fraud_external`, volume `mongo_data`, `kafka` (`apache/kafka:3.9.0` KRaft) và `mongodb` (`mongo:7`). Đã kiểm chứng Airlock chặn kết nối ra Internet từ trong `ie212-mongodb` (`Network is unreachable`).
+- [x] **Bước 1.2:** Xác nhận `ie212-kafka` và `ie212-mongodb` đạt trạng thái `healthy`; tạo sẵn topic `transactions_input` và `fraud_alerts`; test thông mạch gửi/nhận tin nhắn Kafka và ghi/đọc MongoDB (đã dọn topic/collection nháp).
+
+### Chặng 2 — Đóng gói 3 ứng dụng Python từ 4 Notebook (`✅ Hoàn thành — 3/3 bước`)
+- [x] **Bước 2.1 (`producer`):** Tạo `.dockerignore`, tạo `services/producer/{app.py, requirements.txt, Dockerfile}`, thêm service `producer` (`profiles: ["demo"]`) vào `docker-compose.yaml`, build `ie212-producer:latest` và gửi thành công 100 giao dịch thật từ `dataset/test_stream.csv` (có `transaction_id`, `run_id`) lên topic `transactions_input`.
+- [x] **Bước 2.2 (`dashboard`):** Tạo `services/dashboard/{app.py, Dockerfile, requirements.txt, test_dashboard.py}`, thêm service `dashboard` nối 2 mạng `fraud_internal` + `fraud_external`, mở cổng `8501`, chỉ bật `tlsCAFile` khi URI là `mongodb+srv://`/TLS, khóa nút xóa DB sau `ALLOW_DB_RESET=true` + checkbox xác nhận, dùng `@st.fragment(run_every=2)` và lọc `model_version`; kiểm chứng `ie212-dashboard` `healthy`, `test_dashboard.py` PASS, kết nối `mongodb:27017` và `http://localhost:8501/_stcore/health` trả `ok`.
+- [x] **Bước 2.3 (`consumer-rf-v2`):** Tạo `services/consumer/{app.py, Dockerfile, requirements.txt, test_consumer.py}`, bake sẵn 11 JAR Kafka (`spark-sql-kafka-0-10_2.13:4.0.5`), gắn volume `spark_ckpt_rf_v2`, dùng `RawLocalFileSystem` (tránh lỗi `.crc` do CRLF Windows Git), khóa ghép `(transaction_id, model_version)`, tái sử dụng `MongoClient`/`KafkaProducer`, chặn poison pill (`NULL`/`NaN`); kiểm chứng `test_consumer.py` PASS, xử lý 100/100 giao dịch (`11 FRAUD`), `fraud_alerts` không rò `V1..V28`, `POISON-1` bị bỏ qua (`restarts=0`), và chặn Internet trong `fraud_internal`.
+
+### Chặng 3 — Hướng 1: Airlock hoàn chỉnh + Khung `alert-worker` (`⏳ Chưa làm — *Bước tiếp theo*`)
+- [x] Test chứng minh kết nối ra Internet từ bên trong `consumer-rf-v2` và `mongodb` đều thất bại (bị chặn bởi `internal: true`).
+- [ ] Dựng container `alert-worker` nằm giữa `fraud_internal` và `fraud_external`, chỉ đọc topic `fraud_alerts` (đã lọc sạch `V1..V28`) — dùng stub in log trước, chờ ghép code gửi Telegram/Discord chống spam từ `TEAM-ALERT`.
+
+### Chặng 4 — Hướng 2: Shadow Twin Deployment (`⏳ Chưa làm`)
+- [ ] Nhân bản `consumer-hybrid-v3` từ **cùng 1 Docker image Spark**, khóa cùng mức `cpus` và `mem_limit` với `consumer-rf-v2`, tách `KAFKA_GROUP_ID` và volume checkpoint — chạy bản chờ (stub) trước rồi thay model thật của `TEAM-HYBRID`.
+- [ ] Nâng cấp `dashboard` hiển thị song song số ca bắt được, Precision/Recall và độ trễ trung bình giữa `rf_v2` và `hybrid_v3`.
+
+### Chặng 5 — Hướng 3: Chaos Engineering + Circuit Breaker & Diễn tập Demo (`⏳ Chưa làm`)
+- [ ] Dựng `fallback-rule-worker` (Python gọn nhẹ) theo dõi heartbeat của `consumer-hybrid-v3`; khi ML sập thì tự chuyển sang luật rủi ro dự phòng và bật cờ `DEGRADED_MODE` trên Dashboard.
+- [ ] Kiểm chứng đủ 3 tiêu chí Demo Checklist (Airlock, Shadow Twin, và `docker stop`/`docker start` giữa luồng giao dịch: 0 mất, 0 trùng, thời gian hồi phục, số ca lọt trong lúc dự phòng).
+
+---
+
+## 3. Hiện trạng File, Container & Image thực tế
+
+- **Các file Docker đã tạo:**
+  - `docker-compose.yaml` (`fraud_internal`, `fraud_external`, `mongo_data`, `spark_ckpt_rf_v2`, `kafka`, `mongodb`, `producer`, `dashboard`, `consumer-rf-v2`)
+  - `.dockerignore` (loại trừ `.git`, `*.ipynb`, `*.md`, `dataset/`, `aiven/`, `images/`, `models/`, `__pycache__/`, `*.pyc`, `.env`, `.venv/`, `.idea/`)
+  - `services/producer/app.py`, `services/producer/Dockerfile`, `services/producer/requirements.txt`
+  - `services/dashboard/app.py`, `services/dashboard/Dockerfile`, `services/dashboard/requirements.txt`, `services/dashboard/test_dashboard.py`
+  - `services/consumer/app.py`, `services/consumer/Dockerfile`, `services/consumer/requirements.txt`, `services/consumer/test_consumer.py`
+- **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `0.0.0.0:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`).
+- **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`429 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`).
+- **Tài nguyên gốc được giữ nguyên:** 4 notebook `.ipynb`, `models/fraud_rf_v2` (Spark `4.0.5`), `models/threshold.json` (`0.4698`), `dataset/test_stream.csv`, `aiven/`.
+
+---
+
+## 4. Ghi chú Phối hợp Nhóm (`TODO(TEAM-...)`) — Làm gọn, Không giao kèo cứng
+
+Không cần ép giao kèo tên file/thư mục hay bắt 2 thành viên khác sửa code theo mẫu trước — mình tự bọc container, gắn sẵn `# TODO(TEAM-...)`, rồi lúc nhận code/model thì tự đổi đường dẫn hoặc nhét hàm vào đúng chỗ:
+
+```powershell
+Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
+```
+
+### Quy ước gọn cho từng phần ghép
+
+1. **`TEAM-ALERT` (Telegram / Discord chống spam) — không cần giao kèo trước:**
+   - Ở Chặng 3, mình dựng sẵn `services/alert_worker/app.py` (nối `fraud_internal` + `fraud_external`) đọc topic `fraud_alerts` và gọi hàm stub `send_alert(alert)`. Khi bạn đó gửi code, chỉ cần chép logic gửi Telegram/Discord + cooldown vào đúng hàm đó.
+   - Reference payload nội bộ trên `fraud_alerts` (7 trường an toàn, **không có `V1..V28`**): `transaction_id`, `run_id`, `amount`, `fraud_score`, `risk_level`, `model_version`, `event_timestamp`.
+
+2. **`TEAM-HYBRID` (Mô hình Hybrid RF + Isolation Forest) — chỉ cần hỏi trước 1 câu:**
+   - Không cần giao kèo tên thư mục hay schema MongoDB (container của mình tự đọc model rồi upsert theo khóa ghép `("transaction_id", "model_version")`).
+   - **Chỉ hỏi trước 1 điều** (vì sửa đường dẫn không cứu được lệch thư viện): model xuất bằng `PySpark 4.0.5` hay `scikit-learn`/`joblib` (Python mấy), và đầu vào dùng đúng `V1..V28, Amount` trong `creditcard.csv` đúng không?
+
+3. **Schema nội bộ MongoDB (`fraud_detection_db.transactions_log`):**
+   - Đã tạo **Unique Compound Index** trên `("transaction_id", "model_version")` (`rf_v2`, `hybrid_v3`, `fallback_rules` ghi song song không đè nhau).
+   - Các trường đang ghi: `transaction_id`, `run_id`, `model_version`, `Time`, `Amount`, `actual_class`, `prediction`, `fraud_score`, `risk_level`, `status`, `degraded_mode`, `event_timestamp`, `processed_at`, `latency_ms`.
+
+---
+
+## 5. Ghi chú Kỹ thuật & Bài học Thực tế
+
+### Tài nguyên máy hiện tại
+- RAM cấp cho Docker/WSL2: **~7.5 GB** → cần đặt `mem_limit` hợp lý cho từng container để cả cụm 8 container (khi lên đủ Chặng 5) nằm gọn trong ~5.0–5.5 GB.
+- Dung lượng ổ đĩa lúc kiểm tra (sau Bước 2.3): ổ `C:` còn ~22.4 GB trống, ổ `D:` còn ~141.8 GB trống (dữ liệu WSL của Docker Desktop đặt tại `D:\DockerDesktopWSL`).
+
+### Lỗi đã gặp & cách đã xử lý (Chặng 1 – 2.3)
+1. **Lỗi `KAFKA-18281` trên `apache/kafka:3.9.0`:** Kafka 3.9.0 cấm dùng `0.0.0.0` trong `KAFKA_LISTENERS` khi chạy KRaft → phải dùng `KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"`.
+2. **Quyền ghi dữ liệu Kafka:** `apache/kafka:3.9.0` chạy bằng user non-root `appuser`, nên không gắn volume ngoài vào `/var/lib/kafka/data` ở Chặng 1 để tránh lỗi `Permission denied` trên Windows/WSL2 (dữ liệu Kafka vẫn giữ khi `stop/start`, chỉ mất khi `down`).
+3. **Vị trí file khi build Docker & `.dockerignore`:** `requirements.txt` phải đặt đúng trong `services/<tên>/`, và phải chặn `.venv/`, `.idea/` trong `.dockerignore` để không làm phình build context. Lưu ý: nếu `docker compose build` bị lỗi mà vẫn chạy `run`, Docker sẽ chạy lại image cũ còn lưu cache.
+4. **`pyspark.ml` bắt buộc cần `numpy`:** dù inference chạy trên JVM, `pyspark.ml.param` vẫn `import numpy` lúc khởi động → đã thêm `numpy` vào `services/consumer/requirements.txt`.
+5. **`ChecksumException` trên model Spark checkout bằng Windows Git:** Git đổi `*.txt` trong `models/` sang CRLF làm sai lệch file `.crc` → đã bật `spark.hadoop.fs.file.impl=org.apache.hadoop.fs.RawLocalFileSystem` trong `services/consumer/app.py`.
+6. **Tránh lệch offset Kafka vs Spark Checkpoint:** vì `kafka` chạy không volume còn `spark_ckpt_rf_v2` là Named Volume bền vững, luôn dùng `docker compose stop/start` (hoặc `docker compose down -v` khi muốn reset sạch cả 2).
+
+### Trạng thái 6 nguyên tắc `/ponytail-audit` & Việc cần vá ở Chặng 3–5
+- **Đã áp dụng xong (Bước 2.2 – 2.3):** (1) Ghim Spark `4.0.5` + bake sẵn 11 JAR Kafka; (2) Chặn poison pill `NULL`/`NaN` trước `transform()`; (3) Named Volume checkpoint + `startingOffsets="earliest"` + unique index `(transaction_id, model_version)`; (4) Tái sử dụng 1 `MongoClient` & `KafkaProducer`; (5) Dashboard chỉ bật `tlsCAFile` khi có TLS, giữ CORS/XSRF mặc định, khóa nút xóa DB sau `ALLOW_DB_RESET=true` + checkbox; (6) Đã thêm `.env` và `.idea/` vào `.gitignore`.
+- **Cần vá khi sang Chặng 3 – 5:**
+  - Tối ưu healthcheck Kafka (giảm tần suất hoặc dùng `nc -z 127.0.0.1 9092` thay vì mở JVM `kafka-topics.sh` mỗi 10s) trước khi chạy đủ cụm 8 container ở Chặng 5.
+
+---
+
+## 6. Sổ tay Lệnh Docker Hay dùng (Chạy tại `D:\Project\IE212`)
+
+```powershell
+# Bật cụm nền (hoặc tạo lại container sau khi sửa docker-compose.yaml)
+docker compose up -d
+
+# Xem trạng thái các container (chú ý cột STATUS phải là Up ... healthy)
+docker compose ps
+
+# Xem 30 dòng log gần nhất khi 1 service bị lỗi / restart
+docker compose logs --tail 30 kafka
+
+# Chạy producer gửi 100 giao dịch demo rồi tự xóa container tạm
+docker compose --profile demo run --rm producer
+
+# Kiểm tra kết nối Internet từ trong mạng Airlock (phải báo BI_CHAN_AIRLOCK)
+docker compose exec mongodb bash -c "timeout 3 bash -c '</dev/tcp/1.1.1.1/443' && echo CO_MANG || echo BI_CHAN_AIRLOCK"
+
+# Chạy self-check unit test trong container
+docker compose exec -T dashboard python test_dashboard.py
+docker compose exec -T consumer-rf-v2 python test_consumer.py
+
+# Tạm dừng cụm khi nghỉ (giữ nguyên dữ liệu MongoDB/Kafka/Checkpoint)
+docker compose stop
+
+# Reset sạch toàn bộ cụm (xóa cả volume checkpoint để khớp offset Kafka mới)
+docker compose down -v
+
+# Tìm mọi chỗ cần thay code/model của 2 thành viên còn lại
+Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
+```
