@@ -104,7 +104,7 @@ services:
       MONGO_URI: mongodb://mongodb:27017
       MONGO_DB_NAME: fraud_detection_db
       MONGO_COLLECTION_NAME: transactions_log
-      ALLOW_DB_RESET: "false"
+      ALLOW_DB_RESET: ${ALLOW_DB_RESET:-false}
     mem_limit: 512m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)"]
@@ -160,6 +160,12 @@ services:
       ALERT_TOPIC: fraud_alerts
       KAFKA_GROUP_ID: alert-worker-v1
       AUTO_OFFSET_RESET: earliest
+      ALERT_ENABLED: ${ALERT_ENABLED:-true}
+      ALERT_INCLUDE_ZERODAY: ${ALERT_INCLUDE_ZERODAY:-true}
+      ALERT_COOLDOWN_SEC: ${ALERT_COOLDOWN_SEC:-10}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
     mem_limit: 192m
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]

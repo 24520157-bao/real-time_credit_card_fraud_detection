@@ -1,11 +1,13 @@
 from collections import OrderedDict
 import json
+import os
+import tempfile
 
 from kafka.structs import OffsetAndMetadata
 
-from app import ALLOWED_FIELDS, mark_seen, parse_alert, send_alerts
+from app import ALLOWED_FIELDS, mark_seen, parse_alert, send_alerts, update_ready_state
 
-# 1. Strips V1..V28 and arbitrary extra fields, keeping exact 10 ALLOWED_FIELDS (rf_v2 defaults optional fields to None)
+# 1. Strips V1..V28 and arbitrary extra fields, keeping exact 11 ALLOWED_FIELDS (legacy rf_v2 maps risk_level -> risk_tier)
 dirty = json.dumps(
     {
         "transaction_id": "TX-1",
@@ -23,9 +25,15 @@ dirty = json.dumps(
 ).encode("utf-8")
 parsed = parse_alert(dirty)
 assert parsed is not None
+assert len(ALLOWED_FIELDS) == 11
 assert tuple(parsed.keys()) == ALLOWED_FIELDS
+assert "risk_level" not in parsed
 assert not any(k.startswith("V") for k in parsed)
-assert parsed["anomaly_score"] is None and parsed["risk_tier"] is None and parsed["recommended_action"] is None
+assert parsed["risk_tier"] == "HIGH"
+assert parsed["degraded_mode"] is False
+assert parsed["latency_ms"] is None
+assert parsed["anomaly_score"] is None
+assert parsed["recommended_action"] is None
 
 # 2. Rejects None, malformed bytes/JSON, non-dict JSON, blank/nested transaction_id, and NaN/Inf/bool
 assert parse_alert(None) is None
@@ -45,14 +53,15 @@ partial = parse_alert(b'{"transaction_id": "TX-3", "amount": 42, "fraud_score": 
 assert partial == {
     "transaction_id": "TX-3",
     "run_id": "unknown",
+    "model_version": "unknown",
     "amount": 42.0,
     "fraud_score": 0.65,
-    "risk_level": "MEDIUM",
-    "model_version": "unknown",
-    "event_timestamp": None,
     "anomaly_score": None,
-    "risk_tier": None,
+    "risk_tier": "MEDIUM",
     "recommended_action": None,
+    "degraded_mode": False,
+    "latency_ms": None,
+    "event_timestamp": None,
 }
 
 nested_meta = parse_alert(
@@ -68,22 +77,24 @@ nested_meta = parse_alert(
     ).encode()
 )
 assert nested_meta is not None
-assert nested_meta["run_id"] == "unknown" and nested_meta["risk_level"] == "MEDIUM" and nested_meta["model_version"] == "unknown"
+assert nested_meta["run_id"] == "unknown" and nested_meta["risk_tier"] == "MEDIUM" and nested_meta["model_version"] == "unknown"
 
-# 4. Supports 10-field hybrid_v3 payload while sanitizing invalid/nested optional hybrid fields and stripping V1..V28
+# 4. Supports full 11-field hybrid_v3 & fallback_rules degraded payload, sanitizing invalid types and stripping V1..V28
 hybrid_parsed = parse_alert(
     json.dumps(
         {
             "transaction_id": "TX-HYB-1",
             "run_id": "demo-zd",
+            "model_version": "hybrid_v3",
             "amount": 350.0,
             "fraud_score": 0.21,
-            "risk_level": "MEDIUM",
-            "model_version": "hybrid_v3",
-            "event_timestamp": 1700000001.0,
             "anomaly_score": 0.82,
+            "risk_level": "LOW",
             "risk_tier": "MEDIUM_ZERODAY",
             "recommended_action": "SEND_OTP",
+            "degraded_mode": False,
+            "latency_ms": 928.5,
+            "event_timestamp": 1700000001.0,
             "V14": -5.1,
             "extra": "x",
         }
@@ -94,29 +105,62 @@ assert tuple(hybrid_parsed.keys()) == ALLOWED_FIELDS
 assert hybrid_parsed["anomaly_score"] == 0.82
 assert hybrid_parsed["risk_tier"] == "MEDIUM_ZERODAY"
 assert hybrid_parsed["recommended_action"] == "SEND_OTP"
-assert "V14" not in hybrid_parsed and "extra" not in hybrid_parsed
+assert hybrid_parsed["degraded_mode"] is False
+assert hybrid_parsed["latency_ms"] == 928.5
+assert "V14" not in hybrid_parsed and "extra" not in hybrid_parsed and "risk_level" not in hybrid_parsed
 
-bad_hybrid_bool = parse_alert(
+degraded_parsed = parse_alert(
     json.dumps(
         {
-            "transaction_id": "TX-HYB-2",
-            "amount": 50.0,
-            "fraud_score": 0.3,
-            "anomaly_score": True,
-            "risk_tier": {"V1": 1},
-            "recommended_action": ["BLOCK_CARD"],
+            "transaction_id": "TX-DEG-1",
+            "run_id": "chaos-1",
+            "model_version": "fallback_rules",
+            "amount": 2500.0,
+            "fraud_score": 0.85,
+            "anomaly_score": None,
+            "risk_tier": "HIGH",
+            "recommended_action": "SEND_OTP",
+            "degraded_mode": True,
+            "latency_ms": 14.2,
+            "event_timestamp": 1700000002.0,
+            "V14": -7.2,
+            "extra": "secret",
         }
     ).encode("utf-8")
 )
-assert bad_hybrid_bool is not None
-assert bad_hybrid_bool["anomaly_score"] is None
-assert bad_hybrid_bool["risk_tier"] is None
-assert bad_hybrid_bool["recommended_action"] is None
+assert degraded_parsed is not None
+assert tuple(degraded_parsed.keys()) == ALLOWED_FIELDS
+assert degraded_parsed["degraded_mode"] is True
+assert degraded_parsed["latency_ms"] == 14.2
+assert "V14" not in degraded_parsed and "extra" not in degraded_parsed
+
+for bad_degraded in ("true", 1, {"V1": 1}):
+    bad_hybrid_bool = parse_alert(
+        json.dumps(
+            {
+                "transaction_id": "TX-HYB-2",
+                "amount": 50.0,
+                "fraud_score": 0.3,
+                "anomaly_score": True,
+                "latency_ms": True,
+                "degraded_mode": bad_degraded,
+                "risk_tier": {"V1": 1},
+                "recommended_action": ["BLOCK_CARD"],
+            }
+        ).encode("utf-8")
+    )
+    assert bad_hybrid_bool is not None
+    assert bad_hybrid_bool["anomaly_score"] is None
+    assert bad_hybrid_bool["latency_ms"] is None
+    assert bad_hybrid_bool["degraded_mode"] is False
+    assert bad_hybrid_bool["risk_tier"] == "MEDIUM"
+    assert bad_hybrid_bool["recommended_action"] is None
 
 bad_hybrid_nan = parse_alert(
-    b'{"transaction_id": "TX-HYB-3", "amount": 50.0, "fraud_score": 0.3, "anomaly_score": NaN}'
+    b'{"transaction_id": "TX-HYB-3", "amount": 50.0, "fraud_score": 0.3, "anomaly_score": NaN, "latency_ms": NaN}'
 )
-assert bad_hybrid_nan is not None and bad_hybrid_nan["anomaly_score"] is None
+assert bad_hybrid_nan is not None
+assert bad_hybrid_nan["anomaly_score"] is None and bad_hybrid_nan["latency_ms"] is None
 
 # 5. Dedup distinguishes model_version and evicts oldest beyond max_size while keeping refreshed keys
 seen: OrderedDict = OrderedDict()
@@ -130,6 +174,24 @@ assert list(seen.keys()) == [("TX-1", "rf_v2"), ("TX-2", "rf_v2")]
 # 6. OffsetAndMetadata 3-arg signature (kafka-python 2.2+ compat) and batch stub send_alerts
 om = OffsetAndMetadata(1, "", -1)
 assert om.offset == 1 and om.leader_epoch == -1
-assert send_alerts([parsed, hybrid_parsed]) is True
+assert send_alerts([parsed, hybrid_parsed, degraded_parsed]) is True
+
+# 7. Healthcheck ready file is removed after 3 consecutive send failures and recreated on recovery
+with tempfile.TemporaryDirectory() as tmpdir:
+    ready_path = os.path.join(tmpdir, "ready")
+    with open(ready_path, "w", encoding="utf-8"):
+        pass
+
+    failures = update_ready_state(False, 0, ready_file=ready_path)
+    assert failures == 1 and os.path.exists(ready_path)
+    failures = update_ready_state(False, failures, ready_file=ready_path)
+    assert failures == 2 and os.path.exists(ready_path)
+    failures = update_ready_state(False, failures, ready_file=ready_path)
+    assert failures == 3 and not os.path.exists(ready_path)
+    failures = update_ready_state(False, failures, ready_file=ready_path)
+    assert failures == 4 and not os.path.exists(ready_path)
+
+    failures = update_ready_state(True, failures, ready_file=ready_path)
+    assert failures == 0 and os.path.exists(ready_path)
 
 print("test_alert_worker.py: ALL PASSED")

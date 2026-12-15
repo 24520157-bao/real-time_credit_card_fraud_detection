@@ -11,14 +11,15 @@ from kafka.structs import OffsetAndMetadata
 ALLOWED_FIELDS = (
     "transaction_id",
     "run_id",
+    "model_version",
     "amount",
     "fraud_score",
-    "risk_level",
-    "model_version",
-    "event_timestamp",
     "anomaly_score",
     "risk_tier",
     "recommended_action",
+    "degraded_mode",
+    "latency_ms",
+    "event_timestamp",
 )
 READY_FILE = "/tmp/ready"
 
@@ -41,7 +42,7 @@ def _safe_str(val) -> str | None:
 
 
 def parse_alert(raw: bytes | None) -> dict | None:
-    """Airlock trust-boundary sanitizer: validate payload and keep only the 10 safe fields (7 core rf_v2 + 3 optional hybrid_v3)."""
+    """Airlock trust-boundary sanitizer: validate payload and keep only the 11 safe fields (Contract 3.3)."""
     if raw is None:
         return None
     try:
@@ -63,15 +64,36 @@ def parse_alert(raw: bytes | None) -> dict | None:
     return {
         "transaction_id": tx_id,
         "run_id": _safe_str(data.get("run_id")) or "unknown",
+        "model_version": _safe_str(data.get("model_version")) or "unknown",
         "amount": amount,
         "fraud_score": fraud_score,
-        "risk_level": _safe_str(data.get("risk_level")) or "MEDIUM",
-        "model_version": _safe_str(data.get("model_version")) or "unknown",
-        "event_timestamp": _finite_num(data.get("event_timestamp")),
         "anomaly_score": _finite_num(data.get("anomaly_score")),
-        "risk_tier": _safe_str(data.get("risk_tier")),
+        "risk_tier": _safe_str(data.get("risk_tier")) or _safe_str(data.get("risk_level")) or "MEDIUM",
         "recommended_action": _safe_str(data.get("recommended_action")),
+        "degraded_mode": data.get("degraded_mode") is True,
+        "latency_ms": _finite_num(data.get("latency_ms")),
+        "event_timestamp": _finite_num(data.get("event_timestamp")),
     }
+
+
+def update_ready_state(
+    ok: bool,
+    consecutive_failures: int,
+    ready_file: str = READY_FILE,
+    max_failures: int = 3,
+) -> int:
+    if ok:
+        if not os.path.exists(ready_file):
+            with open(ready_file, "w", encoding="utf-8"):
+                pass
+        return 0
+    failures = consecutive_failures + 1
+    if failures >= max_failures:
+        try:
+            os.remove(ready_file)
+        except FileNotFoundError:
+            pass
+    return failures
 
 
 def mark_seen(seen: OrderedDict, key: tuple[str, str], max_size: int = 5000) -> None:
@@ -87,14 +109,16 @@ def send_alerts(alerts: list[dict]) -> bool:
     chỉ trả False (hoặc raise) khi gặp lỗi tạm thời cần retry."""
     # TODO(TEAM-ALERT): Thay stub này bằng AlertNotifier.notify_batch(alerts) (Telegram/Discord + cooldown).
     for alert in alerts:
-        tier = alert["risk_tier"] or alert["risk_level"]
+        degraded = "[DEGRADED]" if alert["degraded_mode"] else ""
         extra = ""
         if alert["recommended_action"]:
             extra += f" action={alert['recommended_action']}"
         if alert["anomaly_score"] is not None:
             extra += f" anomaly={alert['anomaly_score']:.4f}"
+        if alert["latency_ms"] is not None:
+            extra += f" latency={alert['latency_ms']:.1f}ms"
         print(
-            f"[alert-worker][{tier}][{alert['model_version']}] "
+            f"[alert-worker]{degraded}[{alert['risk_tier']}][{alert['model_version']}] "
             f"tx={alert['transaction_id']} run={alert['run_id']} "
             f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}{extra}",
             flush=True,
@@ -141,6 +165,7 @@ def main():
 
     seen: OrderedDict[tuple[str, str], None] = OrderedDict()
     backoff = 1
+    consecutive_failures = 0
 
     try:
         while not stopping:
@@ -187,6 +212,7 @@ def main():
                     # Chỉ in tên lớp ngoại lệ để không lộ token/webhook URL ra log
                     print(f"[alert-worker][ERROR] send_alerts failed ({type(exc).__name__})", flush=True)
                     ok = False
+                consecutive_failures = update_ready_state(ok, consecutive_failures)
 
             if ok:
                 for key in batch_keys:
