@@ -33,17 +33,21 @@ def _base_tx(**overrides) -> dict:
     return tx
 
 
-# 1. Heartbeat health evaluation (timeout & STOPPED detection)
+# 1. Heartbeat health evaluation (timeout, startup grace 45s & stale STOPPED across restarts)
 now = 1000.0
 assert is_primary_healthy({"status": "ALIVE", "last_seen": 995.0}, now, 10.0) is True
 assert is_primary_healthy({"status": "ALIVE", "last_seen": 990.0}, now, 10.0) is True
 assert is_primary_healthy({"status": "ALIVE", "last_seen": 989.9}, now, 10.0) is False
 assert is_primary_healthy({"status": "STOPPED", "last_seen": 999.0}, now, 10.0) is False
 assert is_primary_healthy(None, now, 10.0) is False
-assert is_primary_healthy(None, 1015.0, 10.0, started_at=1000.0) is True
-assert is_primary_healthy(None, 1020.0, 10.0, started_at=1000.0) is True
-assert is_primary_healthy(None, 1020.1, 10.0, started_at=1000.0) is False
-assert is_primary_healthy(None, 1025.0, 30.0, started_at=1000.0) is True
+assert is_primary_healthy(None, 1035.0, 10.0, started_at=1000.0) is True
+assert is_primary_healthy(None, 1045.0, 10.0, started_at=1000.0) is True
+assert is_primary_healthy(None, 1045.1, 10.0, started_at=1000.0) is False
+assert is_primary_healthy(None, 1055.0, 60.0, started_at=1000.0) is True
+# Stale STOPPED/ALIVE from previous compose run (last_seen < started_at) stays STANDBY during 45s grace
+assert is_primary_healthy({"status": "STOPPED", "last_seen": 990.0}, 1030.0, 10.0, started_at=1000.0) is True
+assert is_primary_healthy({"status": "STOPPED", "last_seen": 990.0}, 1045.1, 10.0, started_at=1000.0) is False
+# Fresh STOPPED written AFTER started_at immediately triggers DEGRADED_MODE
 assert is_primary_healthy({"status": "STOPPED", "last_seen": 1005.0}, 1005.0, 10.0, started_at=1000.0) is False
 assert is_primary_healthy({"status": "ALIVE", "last_seen": float("nan")}, now, 10.0) is False
 
@@ -314,9 +318,9 @@ assert degraded is False and last_check == 1002.1
 assert fake_hb.find_calls == 2 and fake_hb.update_calls == 2
 
 degraded, last_check = sync_heartbeat_if_due(
-    fake_hb, "consumer-hybrid-v3", "fallback-rule-worker", degraded, last_check, 1025.0, 10.0, 2.0, 1000.0
+    fake_hb, "consumer-hybrid-v3", "fallback-rule-worker", degraded, last_check, 1050.0, 10.0, 2.0, 1000.0
 )
-assert degraded is True and last_check == 1025.0
+assert degraded is True and last_check == 1050.0
 assert fake_hb.find_calls == 3 and fake_hb.update_calls == 3
 
 print("test_fallback_worker.py: ALL PASSED")

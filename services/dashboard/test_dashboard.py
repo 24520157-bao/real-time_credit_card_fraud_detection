@@ -7,6 +7,7 @@ from app import (
     DEFAULT_RF_THRESHOLD,
     build_kpi_pipeline,
     build_match,
+    build_recent_pipeline,
     build_shadow_twin_pipeline,
     compute_metrics,
     evaluate_system_status,
@@ -31,7 +32,8 @@ assert is_db_reset_allowed("false") is False
 assert is_db_reset_allowed("true") is True
 assert is_db_reset_allowed(" TRUE ") is True
 
-# 2. Threshold loading with fallback anomaly_threshold=0.62
+# 2. Threshold loading with fallback aligned to models/threshold.json
+assert DEFAULT_RF_THRESHOLD == 0.3094 and DEFAULT_IF_THRESHOLD == 0.6098
 with tempfile.TemporaryDirectory() as tmpdir:
     rf_only_path = os.path.join(tmpdir, "th_rf.json")
     with open(rf_only_path, "w", encoding="utf-8") as f:
@@ -49,14 +51,14 @@ with tempfile.TemporaryDirectory() as tmpdir:
         True,
     )
 
-# 3. Match & Aggregation pipeline builders (Shadow Twin dedup + risk_tier filter)
+# 3. Match & Aggregation pipeline builders (Shadow Twin dedup; KPI never filtered by risk_tier)
 assert build_match("  ", "Tất cả") == {}
 assert build_match(" demo-01 ", "Tất cả") == {"run_id": "demo-01"}
 assert build_match("demo-01", "rf_v2") == {"run_id": "demo-01", "model_version": "rf_v2"}
-assert "$expr" in build_match("demo-01", "Tất cả", "MEDIUM_ZERODAY")
 
-all_pipe = build_kpi_pipeline("demo-01", "Tất cả", "MEDIUM_ZERODAY")
+all_pipe = build_kpi_pipeline("demo-01", "Tất cả")
 assert not any("$sort" in st for st in all_pipe)
+assert not any("$match" in st and "_tier" in st["$match"] for st in all_pipe)
 dedup_stages = [st for st in all_pipe if "$group" in st and st["$group"].get("_id") == "$transaction_id"]
 assert len(dedup_stages) == 1 and "$top" in dedup_stages[0]["$group"]["doc"]
 assert set(dedup_stages[0]["$group"]["doc"]["$top"]["output"].keys()) == {
@@ -65,8 +67,22 @@ assert set(dedup_stages[0]["$group"]["doc"]["$top"]["output"].keys()) == {
     "latency_ms",
     "Amount",
 }
-single_pipe = build_kpi_pipeline("demo-01", "hybrid_v3", "Tất cả")
+single_pipe = build_kpi_pipeline("demo-01", "hybrid_v3")
 assert not any("$group" in st and st["$group"].get("_id") == "$transaction_id" for st in single_pipe)
+
+# 3b. build_recent_pipeline deduplicates Shadow Twin BEFORE filtering _tier
+recent_all_low = build_recent_pipeline("demo-01", "Tất cả", "LOW", limit=50)
+dedup_idx = next(i for i, st in enumerate(recent_all_low) if "$group" in st and st["$group"].get("_id") == "$transaction_id")
+tier_match_idx = next(i for i, st in enumerate(recent_all_low) if st == {"$match": {"_tier": "LOW"}})
+assert dedup_idx < tier_match_idx
+assert recent_all_low[dedup_idx]["$group"]["doc"]["$top"]["output"] == "$$ROOT"
+assert {"$sort": {"processed_at": -1}} in recent_all_low
+assert {"$limit": 50} in recent_all_low
+
+recent_single = build_recent_pipeline("demo-01", "hybrid_v3", "Tất cả", limit=200)
+assert not any("$group" in st for st in recent_single)
+assert not any("$match" in st and "_tier" in st["$match"] for st in recent_single)
+
 st_pipe = build_shadow_twin_pipeline("demo-01")
 assert st_pipe[0]["$match"] == {"model_version": {"$in": ["rf_v2", "hybrid_v3"]}, "run_id": "demo-01"}
 

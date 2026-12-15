@@ -64,7 +64,7 @@ flowchart LR
 ├── docker-compose.yaml
 ├── .env.example
 ├── dataset/                    # Tập dữ liệu ULB creditcard.csv & test_stream.csv (không commit)
-├── models/                     # Mô hình Spark fraud_rf_v2/, threshold.json (+ isolation_forest.joblib từ TV1)
+├── models/                     # Mô hình Spark fraud_rf_v2/, isolation_forest.joblib, threshold.json
 ├── ml/                         # Huấn luyện Hybrid / Zero-day offline (TV1)
 ├── images/                     # Biểu đồ đánh giá & ảnh minh họa
 ├── services/
@@ -111,7 +111,7 @@ docker compose exec -T dashboard python seed_mock_mongo.py --clean
 docker compose exec -T dashboard python seed_mock_mongo.py --clean --degraded
 ```
 
-### Phát luồng giao dịch thật qua Kafka *(sau khi ghép nhánh TV1/TV2)*
+### Phát luồng giao dịch thật qua Kafka
 ```powershell
 # Luồng demo chuẩn
 docker compose --profile demo run --rm producer python app.py --mode demo --total 100 --delay 0.2
@@ -140,7 +140,9 @@ docker start ie212-consumer-hybrid-v3
 docker compose exec -T dashboard python test_dashboard.py
 docker compose exec -T fallback-rule-worker python test_fallback_worker.py
 docker compose exec -T alert-worker python test_alert_worker.py
+docker compose exec -T alert-worker python test_notifier.py
 docker compose exec -T consumer-rf-v2 python test_consumer.py
+docker compose exec -T consumer-hybrid-v3 python test_hybrid_scorer.py
 docker compose --profile demo run --rm producer python test_producer.py
 ```
 
@@ -150,7 +152,10 @@ docker compose --profile demo run --rm producer python test_producer.py
 
 - `images/pr_curve.png`: Đường cong PR-AUC đánh giá mô hình offline `fraud_rf_v2`.
 - `images/load_test_latency.png`: Biểu đồ độ trễ khi tải thử luồng giao dịch.
-<!-- TODO(TEAM-TV1): Nhúng images/hybrid_comparison.png sau khi TV1 merge PR #3. -->
+- `images/hybrid_comparison.png`: So sánh tỷ lệ phát hiện `rf_v2` vs `hybrid_v3` trên tập Test thật (`82.5%` Recall, `0.443%` OTP trên Normal) và 100 mẫu Zero-day giả lập (`0.0%` vs `100.0%`).
+
+![So sánh RF thuần vs Hybrid](images/hybrid_comparison.png)
+
 <!-- TODO(TEAM-DEMO): Bổ sung ảnh chụp Dashboard Hybrid + DEGRADED_MODE và thông báo Telegram/Discord sau Demo Checklist. -->
 
 ---
