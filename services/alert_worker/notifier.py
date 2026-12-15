@@ -1,13 +1,10 @@
 """Multi-channel fraud alert notifier (Telegram Bot & Discord Webhook) with batching and cooldown."""
 
-import logging
 import os
 import time
 from typing import Any
 
 import requests
-
-logger = logging.getLogger(__name__)
 
 _DISCORD_COLOR_HIGH = 0xE74C3C
 _DISCORD_COLOR_ZERODAY = 0xF39C12
@@ -39,6 +36,14 @@ def _fmt_score(val: Any) -> str:
     return f"{float(val):.3f}" if val is not None else "N/A"
 
 
+def _rank_key(doc: dict[str, Any]) -> tuple[int, float, float]:
+    rf = float(doc.get("fraud_score") or 0.0)
+    anom = float(doc.get("anomaly_score") or 0.0)
+    if _tier(doc) == "HIGH":
+        return (0, -rf, -anom)
+    return (1, -anom, -rf)
+
+
 class AlertNotifier:
     """Sends batch-aggregated, rate-limited fraud alerts to Telegram and/or Discord."""
 
@@ -63,15 +68,9 @@ class AlertNotifier:
 
     @classmethod
     def from_env(cls) -> "AlertNotifier":
-        include_raw = os.getenv("ALERT_INCLUDE_MEDIUM")
-        include_medium = (
-            _env_bool("ALERT_INCLUDE_ZERODAY", True)
-            if include_raw is None or not include_raw.strip()
-            else _env_bool("ALERT_INCLUDE_MEDIUM", True)
-        )
         return cls(
             enabled=_env_bool("ALERT_ENABLED", True),
-            include_medium=include_medium,
+            include_medium=_env_bool("ALERT_INCLUDE_ZERODAY", True),
             cooldown_sec=float((os.getenv("ALERT_COOLDOWN_SEC") or "").strip() or "10"),
             telegram_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
@@ -97,7 +96,8 @@ class AlertNotifier:
 
             action = d.get("recommended_action") or ("BLOCK_CARD" if tier == "HIGH" else "SEND_OTP")
             action_label = _ACTION_LABELS.get(action, action)
-            score_line = f"• Fraud Score (RF): {_fmt_score(d.get('fraud_score'))}"
+            score_label = "Rule Score (Fallback)" if d.get("degraded_mode") is True else "Fraud Score (RF)"
+            score_line = f"• {score_label}: {_fmt_score(d.get('fraud_score'))}"
             if d.get("anomaly_score") is not None:
                 score_line += f" | Anomaly Score (IF): {_fmt_score(d.get('anomaly_score'))}"
 
@@ -117,14 +117,7 @@ class AlertNotifier:
         n_medium = sum(1 for d in alert_docs if _tier(d) in _SECONDARY_TIERS)
         n_degraded = sum(1 for d in alert_docs if d.get("degraded_mode") is True)
         total_amt = sum(_amount(d) for d in alert_docs)
-        ranked = sorted(
-            alert_docs,
-            key=lambda d: (
-                0 if _tier(d) == "HIGH" else 1,
-                -float(d.get("fraud_score") or 0.0),
-                -float(d.get("anomaly_score") or 0.0),
-            ),
-        )[:_TOP_N]
+        ranked = sorted(alert_docs, key=_rank_key)[:_TOP_N]
 
         lines = [
             f"🚨 TỔNG HỢP CẢNH BÁO BATCH ({len(alert_docs)} GD rủi ro)",
@@ -159,11 +152,11 @@ class AlertNotifier:
             )
         except requests.RequestException as exc:
             # Never log exc message/URL because it contains the bot token.
-            logger.warning("Telegram alert error: %s", type(exc).__name__)
+            print(f"[alert-worker][WARN] Telegram alert error: {type(exc).__name__}", flush=True)
             return False
         if resp.ok:
             return True
-        logger.warning("Telegram alert failed with HTTP %s", resp.status_code)
+        print(f"[alert-worker][WARN] Telegram alert failed with HTTP {resp.status_code}", flush=True)
         return False
 
     def _send_discord(self, msg: str, has_high: bool) -> bool:
@@ -182,11 +175,11 @@ class AlertNotifier:
             resp = requests.post(self.discord_webhook_url, json=payload, timeout=self.timeout)
         except requests.RequestException as exc:
             # Never log exc message/URL because it contains the webhook secret.
-            logger.warning("Discord alert error: %s", type(exc).__name__)
+            print(f"[alert-worker][WARN] Discord alert error: {type(exc).__name__}", flush=True)
             return False
         if resp.ok:
             return True
-        logger.warning("Discord alert failed with HTTP %s", resp.status_code)
+        print(f"[alert-worker][WARN] Discord alert failed with HTTP {resp.status_code}", flush=True)
         return False
 
     def deliver_batch(self, docs: list[dict[str, Any]]) -> str:
@@ -197,22 +190,20 @@ class AlertNotifier:
         if not alert_docs:
             return "skipped"
         if not ((self.telegram_token and self.telegram_chat_id) or self.discord_webhook_url):
-            logger.warning("Alert skipped: no Telegram or Discord channel configured")
+            print("[alert-worker][WARN] Alert skipped: no Telegram or Discord channel configured", flush=True)
             return "skipped"
 
-        now = time.monotonic()
-        if self.cooldown_sec > 0 and self._last_sent_ts is not None and (now - self._last_sent_ts) < self.cooldown_sec:
-            logger.info("Alert skipped due to cooldown (%.1fs remaining)", self.cooldown_sec - (now - self._last_sent_ts))
-            return "skipped"
+        if self.cooldown_sec > 0 and self._last_sent_ts is not None:
+            remaining = self.cooldown_sec - (time.monotonic() - self._last_sent_ts)
+            if remaining > 0:
+                print(f"[alert-worker] Alert skipped due to cooldown ({remaining:.1f}s remaining)", flush=True)
+                return "skipped"
 
         msg = self.format_message(alert_docs)
         has_high = any(_tier(d) == "HIGH" for d in alert_docs)
         tg_ok = self._send_telegram(msg)
         dc_ok = self._send_discord(msg, has_high)
         if tg_ok or dc_ok:
-            self._last_sent_ts = now
+            self._last_sent_ts = time.monotonic()
             return "sent"
         return "failed"
-
-    def notify_batch(self, docs: list[dict[str, Any]]) -> bool:
-        return self.deliver_batch(docs) == "sent"

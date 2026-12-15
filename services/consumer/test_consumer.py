@@ -2,7 +2,11 @@ import json
 import os
 from pathlib import Path
 
-from app import build_alert_payload, build_mongo_doc, classify_rf_only, write_heartbeat
+from unittest.mock import MagicMock, patch
+
+from kafka.errors import TopicAlreadyExistsError
+
+from app import build_alert_payload, build_mongo_doc, classify_rf_only, ensure_topics, process_rows, write_heartbeat
 from hybrid_scorer import FEATURE_COLS as IF_FEATURES, HybridScorer
 
 EXPECTED_MONGO_KEYS = {
@@ -60,6 +64,9 @@ class _StubHybridScorer:
 
     threshold = 0.3094
     anomaly_threshold = 0.6098
+
+    def score_anomaly_batch(self, rows):
+        return [0.85 if float(r.get("Amount", 0.0)) >= 1000.0 else 0.20 for r in rows]
 
     def classify(self, fraud_score: float, anomaly_score: float) -> dict:
         is_anomaly = float(anomaly_score) >= self.anomaly_threshold
@@ -173,5 +180,99 @@ assert hb.calls[0] == (
     True,
 )
 assert hb.calls[1][1]["$set"]["status"] == "STOPPED"
+
+# 6. process_rows integrates HybridScorer -> Mongo bulk_write -> 11-field Airlock Kafka alerts
+class _FakeCol:
+    def __init__(self):
+        self.batches = []
+
+    def bulk_write(self, ops, ordered=False):
+        self.batches.append((ops, ordered))
+
+
+class _FakeFuture:
+    def __init__(self):
+        self.waited = False
+
+    def get(self, timeout=10):
+        self.waited = True
+
+
+class _FakeProducer:
+    def __init__(self):
+        self.sent = []
+        self.flushed = 0
+        self.futures = []
+
+    def send(self, topic, value=None):
+        self.sent.append((topic, value))
+        fut = _FakeFuture()
+        self.futures.append(fut)
+        return fut
+
+    def flush(self):
+        self.flushed += 1
+
+
+extreme_zd = {c: (0.0 if c in {"V1", "V3", "V4", "V7", "V9", "V10", "V11", "V12", "V14", "V16", "V17"} else 8.0) for c in IF_FEATURES}
+extreme_zd["Amount"] = 5000.0
+hyb_col, hyb_prod = _FakeCol(), _FakeProducer()
+hyb_rows = [
+    {**base_features, "transaction_id": "TX-B-HIGH", "run_id": "r1", "Amount": 90.0, "fraud_score": 0.91, "Class": 1.0, "event_timestamp": 999.0},
+    {**extreme_zd, "transaction_id": "TX-B-ZD", "run_id": "r1", "fraud_score": 0.05, "Class": 1.0, "is_synthetic_zeroday": True, "event_timestamp": 999.5},
+    {**base_features, "transaction_id": "TX-B-LOW", "run_id": "r1", "Amount": 15.0, "fraud_score": 0.02, "Class": 0.0, "event_timestamp": 999.8},
+]
+hyb_docs = process_rows(
+    hyb_rows,
+    hyb_col,
+    hyb_prod,
+    "fraud_alerts",
+    "hybrid_v3",
+    scorer.threshold,
+    hybrid_scorer=scorer,
+    publish_alerts=True,
+    batch_id=7,
+    now=1000.0,
+)
+assert len(hyb_docs) == 3 and len(hyb_col.batches) == 1 and len(hyb_col.batches[0][0]) == 3
+assert [d["risk_tier"] for d in hyb_docs] == ["HIGH", "MEDIUM_ZERODAY", "LOW"]
+assert len(hyb_prod.sent) == 2 and hyb_prod.flushed == 1 and all(f.waited for f in hyb_prod.futures)
+assert {a["transaction_id"] for _, a in hyb_prod.sent} == {"TX-B-HIGH", "TX-B-ZD"}
+assert all(set(a.keys()) == EXPECTED_ALERT_KEYS and not any(k.startswith("V") for k in a) for _, a in hyb_prod.sent)
+
+rf_col = _FakeCol()
+rf_docs = process_rows(
+    hyb_rows[:2],
+    rf_col,
+    None,
+    "fraud_alerts",
+    "rf_v2",
+    0.3094,
+    hybrid_scorer=None,
+    publish_alerts=False,
+    batch_id=8,
+    now=1000.0,
+)
+assert len(rf_docs) == 2 and all(d["alert_queued"] is False and d["anomaly_score"] is None for d in rf_docs)
+assert process_rows([], rf_col, None, "fraud_alerts", "rf_v2", 0.3094) == []
+
+# 7. ensure_topics creates each topic, ignores TopicAlreadyExistsError, and closes admin
+fake_admin = MagicMock()
+created_names = []
+
+
+def _fake_create(topics):
+    name = topics[0].name
+    created_names.append(name)
+    if name == "fraud_alerts":
+        raise TopicAlreadyExistsError("exists")
+
+
+fake_admin.create_topics.side_effect = _fake_create
+with patch("kafka.admin.KafkaAdminClient", return_value=fake_admin) as mock_cls:
+    ensure_topics("kafka:9092", ["transactions_input", "fraud_alerts", "transactions_input", ""])
+assert mock_cls.call_args.kwargs == {"bootstrap_servers": "kafka:9092"}
+assert created_names == ["transactions_input", "fraud_alerts"]
+assert fake_admin.close.call_count == 1
 
 print("test_consumer.py: ALL PASSED")

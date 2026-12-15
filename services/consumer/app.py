@@ -133,6 +133,85 @@ def write_heartbeat(
     )
 
 
+def ensure_topics(bootstrap: str, topics: list[str]) -> None:
+    """Create Kafka topics upfront so Spark subscribe does not crash-loop on a fresh broker."""
+    from kafka.admin import KafkaAdminClient, NewTopic
+    from kafka.errors import TopicAlreadyExistsError
+
+    admin = KafkaAdminClient(bootstrap_servers=bootstrap)
+    try:
+        for name in dict.fromkeys(t for t in topics if t):
+            try:
+                admin.create_topics([NewTopic(name=name, num_partitions=1, replication_factor=1)])
+            except TopicAlreadyExistsError:
+                pass
+    finally:
+        admin.close()
+
+
+def process_rows(
+    row_dicts: list[dict],
+    col,
+    alert_producer,
+    alert_topic: str,
+    model_version: str,
+    threshold: float,
+    *,
+    hybrid_scorer=None,
+    publish_alerts: bool = True,
+    batch_id: int = 0,
+    now: float | None = None,
+) -> list[dict]:
+    if not row_dicts:
+        return []
+    anomaly_scores = (
+        hybrid_scorer.score_anomaly_batch(row_dicts)
+        if hybrid_scorer is not None
+        else [None] * len(row_dicts)
+    )
+    processed_at = time.time() if now is None else float(now)
+    docs = [
+        build_mongo_doc(
+            r,
+            model_version,
+            threshold,
+            processed_at,
+            anomaly_score=None if anom is None else float(anom),
+            hybrid_scorer=hybrid_scorer,
+            publish_alerts=publish_alerts,
+        )
+        for r, anom in zip(row_dicts, anomaly_scores)
+    ]
+
+    ops = [
+        UpdateOne(
+            {"transaction_id": d["transaction_id"], "model_version": d["model_version"]},
+            {"$set": d},
+            upsert=True,
+        )
+        for d in docs
+    ]
+    col.bulk_write(ops, ordered=False)
+
+    alerts = []
+    if alert_producer is not None:
+        alerts = [build_alert_payload(d) for d in docs if d["alert_queued"]]
+        futures = [alert_producer.send(alert_topic, value=a) for a in alerts]
+        if futures:
+            alert_producer.flush()
+            for fut in futures:
+                fut.get(timeout=10)
+
+    n_high = sum(1 for d in docs if d["risk_tier"] == "HIGH")
+    n_zd = sum(1 for d in docs if d["risk_tier"] == "MEDIUM_ZERODAY")
+    print(
+        f"[consumer:{model_version}][batch {batch_id}] {len(docs)} tx | "
+        f"HIGH={n_high} | ZERODAY={n_zd} | alerts={len(alerts)}",
+        flush=True,
+    )
+    return docs
+
+
 def main():
     from pyspark.ml import PipelineModel
     from pyspark.ml.functions import vector_to_array
@@ -146,9 +225,9 @@ def main():
     mongo_db = os.getenv("MONGO_DB_NAME", "fraud_detection_db")
     mongo_col_name = os.getenv("MONGO_COLLECTION_NAME", "transactions_log")
     hb_col_name = os.getenv("HEARTBEAT_COLLECTION_NAME", "service_heartbeats")
-    model_path = os.getenv("MODEL_PATH", "/app/model")
+    model_path = os.getenv("MODEL_PATH", "/app/models/fraud_rf_v2")
     model_if_path = os.getenv("MODEL_IF_PATH", "/app/models/isolation_forest.joblib")
-    threshold_path = os.getenv("THRESHOLD_PATH", "/app/threshold.json")
+    threshold_path = os.getenv("THRESHOLD_PATH", "/app/models/threshold.json")
     model_version = os.getenv("MODEL_VERSION", "rf_v2")
     service_name = os.getenv("SERVICE_NAME") or f"consumer-{model_version}"
     scoring_mode = (os.getenv("SCORING_MODE") or "rf_only").strip().lower()
@@ -222,6 +301,8 @@ def main():
     ]
     schema = StructType(fields)
 
+    ensure_topics(bootstrap, [input_topic, *([alert_topic] if publish_alerts else [])])
+
     raw = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", bootstrap)
@@ -267,60 +348,16 @@ def main():
         rows = batch_df.collect()
         if not rows:
             return
-        row_dicts = [r.asDict() for r in rows]
-        if hybrid_scorer is not None:
-            anomaly_scores = hybrid_scorer.score_anomaly_batch(row_dicts)
-            processed_at = time.time()
-            docs = [
-                build_mongo_doc(
-                    r,
-                    model_version,
-                    threshold,
-                    processed_at,
-                    anomaly_score=float(anom),
-                    hybrid_scorer=hybrid_scorer,
-                    publish_alerts=publish_alerts,
-                )
-                for r, anom in zip(row_dicts, anomaly_scores)
-            ]
-        else:
-            processed_at = time.time()
-            docs = [
-                build_mongo_doc(
-                    r,
-                    model_version,
-                    threshold,
-                    processed_at,
-                    publish_alerts=publish_alerts,
-                )
-                for r in row_dicts
-            ]
-
-        ops = [
-            UpdateOne(
-                {"transaction_id": d["transaction_id"], "model_version": d["model_version"]},
-                {"$set": d},
-                upsert=True,
-            )
-            for d in docs
-        ]
-        col.bulk_write(ops, ordered=False)
-
-        alerts = []
-        if alert_producer is not None:
-            alerts = [build_alert_payload(d) for d in docs if d["alert_queued"]]
-            futures = [alert_producer.send(alert_topic, value=a) for a in alerts]
-            if futures:
-                alert_producer.flush()
-                for fut in futures:
-                    fut.get(timeout=10)
-
-        n_high = sum(1 for d in docs if d["risk_tier"] == "HIGH")
-        n_zd = sum(1 for d in docs if d["risk_tier"] == "MEDIUM_ZERODAY")
-        print(
-            f"[consumer:{model_version}][batch {batch_id}] {len(docs)} tx | "
-            f"HIGH={n_high} | ZERODAY={n_zd} | alerts={len(alerts)}",
-            flush=True,
+        process_rows(
+            [r.asDict() for r in rows],
+            col,
+            alert_producer,
+            alert_topic,
+            model_version,
+            threshold,
+            hybrid_scorer=hybrid_scorer,
+            publish_alerts=publish_alerts,
+            batch_id=batch_id,
         )
 
     query = (
