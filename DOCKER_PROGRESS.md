@@ -57,7 +57,7 @@
   - `services/consumer/app.py`, `services/consumer/Dockerfile`, `services/consumer/requirements.txt`, `services/consumer/test_consumer.py`
 - **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `127.0.0.1:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`).
 - **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`219 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`).
-- **Tài nguyên gốc được giữ nguyên:** 4 notebook `.ipynb`, `models/fraud_rf_v2` (Spark `4.0.5`), `models/threshold.json` (`0.4698`), `dataset/test_stream.csv`, `aiven/`.
+- **Tài nguyên gốc được giữ nguyên:** 4 notebook `.ipynb`, `models/fraud_rf_v2` (Spark `4.0.5`), `models/threshold.json` (đọc động lúc khởi động), `dataset/test_stream.csv`, `aiven/`.
 
 ---
 

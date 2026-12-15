@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import signal
 import time
 
 from kafka import KafkaProducer
@@ -177,12 +178,24 @@ def main():
         .trigger(processingTime="1 second")
         .start()
     )
+    stopping = False
+
+    def _handle_sigterm(*_):
+        nonlocal stopping
+        stopping = True
+        print(f"[consumer:{model_version}] SIGTERM received, stopping...")
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
-        query.awaitTermination()
+        while query.isActive and not stopping:
+            query.awaitTermination(1)
     finally:
+        if query.isActive:
+            query.stop()
+        spark.stop()
         alert_producer.close()
         mongo_client.close()
-        spark.stop()
+        print(f"[consumer:{model_version}] Shutdown complete.")
 
 
 if __name__ == "__main__":
