@@ -445,7 +445,7 @@ def _render_scatter(tx_col, run_id: str, rf_th: float, if_th: float) -> None:
         color_discrete_map=TIER_COLORS,
         hover_data=[
             c
-            for c in ("transaction_id", "Amount", "recommended_action", "actual_class", "is_synthetic_zeroday")
+            for c in ("transaction_id", "Amount", "recommended_action", "actual_class", "is_synthetic_zeroday", "latency_ms")
             if c in sdf.columns
         ],
         labels={"fraud_score": "RF fraud_score", "anomaly_score": "IF anomaly_score", "risk_tier": "Tầng rủi ro"},
@@ -534,10 +534,13 @@ def main():
 
         m = compute_metrics(agg[0]) if agg else None
         if m is not None:
+            total = m["total"]
+            high_pct = (m["high_count"] / total * 100.0) if total else 0.0
+            zd_pct = (m["zeroday_count"] / total * 100.0) if total else 0.0
             c = st.columns(6)
-            c[0].metric("Tổng GD đã quét", f"{m['total']:,}")
-            c[1].metric("🚨 HIGH", f"{m['high_count']:,}")
-            c[2].metric("🟠 ZERO-DAY", f"{m['zeroday_count']:,}")
+            c[0].metric("Tổng GD đã quét", f"{total:,}")
+            c[1].metric("🚨 HIGH", f"{m['high_count']:,} ({high_pct:.1f}%)")
+            c[2].metric("🟠 ZERO-DAY", f"{m['zeroday_count']:,} ({zd_pct:.1f}%)")
             c[3].metric("💰 Tổng tiền rủi ro", f"${m['flagged_amount']:,.2f}")
             c[4].metric("⚡ Độ trễ TB", f"{m['avg_latency']:.0f} ms")
             c[5].metric("🎯 Precision / Recall", f"{m['precision']:.1f}% / {m['recall']:.1f}%")
