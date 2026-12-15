@@ -9,6 +9,11 @@ from kafka import KafkaConsumer
 from kafka.errors import KafkaError
 from kafka.structs import OffsetAndMetadata
 
+try:
+    from notifier import AlertNotifier
+except ImportError:
+    from services.alert_worker.notifier import AlertNotifier
+
 ALLOWED_FIELDS = (
     "transaction_id",
     "run_id",
@@ -105,10 +110,9 @@ def mark_seen(seen: OrderedDict, key: tuple[str, str], max_size: int = 5000) -> 
         seen.popitem(last=False)
 
 
-def send_alerts(alerts: list[dict]) -> bool:
+def send_alerts(alerts: list[dict], notifier: AlertNotifier | None = None) -> bool:
     """Gửi theo batch. Trả True nếu đã gửi hoặc chủ động bỏ qua (cooldown / ALERT_ENABLED=false);
     chỉ trả False (hoặc raise) khi gặp lỗi tạm thời cần retry."""
-    # TODO(TEAM-ALERT): Thay stub này bằng AlertNotifier.notify_batch(alerts) (Telegram/Discord + cooldown).
     for alert in alerts:
         degraded = "[DEGRADED]" if alert["degraded_mode"] else ""
         extra = ""
@@ -124,7 +128,8 @@ def send_alerts(alerts: list[dict]) -> bool:
             f"amount=${alert['amount']:.2f} score={alert['fraud_score']:.4f}{extra}",
             flush=True,
         )
-    return True
+    active_notifier = notifier if notifier is not None else AlertNotifier.from_env()
+    return active_notifier.deliver_batch(alerts) != "failed"
 
 
 def _sleep_with_stop(seconds: int, is_stopping) -> None:
@@ -269,6 +274,7 @@ def main():
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    notifier = AlertNotifier.from_env()
     seen: OrderedDict[tuple[str, str], None] = OrderedDict()
     backoff = 1
     consecutive_failures = 0
@@ -284,6 +290,7 @@ def main():
                 consecutive_failures,
                 send_failed,
                 lambda: stopping,
+                send_fn=lambda batch: send_alerts(batch, notifier=notifier),
             )
     finally:
         try:
