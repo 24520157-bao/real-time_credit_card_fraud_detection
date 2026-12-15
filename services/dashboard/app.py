@@ -35,7 +35,8 @@ def compute_metrics(a: dict) -> dict:
     fn = int(a.get("fn") or 0)
     tn = int(a.get("tn") or 0)
     total = int(a.get("total") or 0)
-    flagged = tp + fp
+    labeled_flagged = tp + fp
+    flagged = int(a["flagged"]) if a.get("flagged") is not None else labeled_flagged
     avg_lat = a.get("avg_latency")
     flagged_amt = a.get("flagged_amount")
     return {
@@ -45,7 +46,7 @@ def compute_metrics(a: dict) -> dict:
         "fn": fn,
         "tn": tn,
         "flagged": flagged,
-        "precision": (tp / flagged * 100.0) if flagged else 0.0,
+        "precision": (tp / labeled_flagged * 100.0) if labeled_flagged else 0.0,
         "recall": (tp / (tp + fn) * 100.0) if (tp + fn) else 0.0,
         "avg_latency": 0.0 if avg_lat is None else float(avg_lat),
         "flagged_amount": 0.0 if flagged_amt is None else float(flagged_amt),
@@ -97,8 +98,11 @@ def main():
     if is_db_reset_allowed(os.getenv("ALLOW_DB_RESET")):
         confirm = st.sidebar.checkbox("Xác nhận xóa toàn bộ dữ liệu DB")
         if st.sidebar.button("🗑️ Xóa dữ liệu cũ để Demo lại", disabled=not confirm):
-            col.delete_many({})
-            st.sidebar.success("Đã làm sạch database!")
+            try:
+                col.delete_many({})
+                st.sidebar.success("Đã làm sạch database!")
+            except PyMongoError as exc:
+                st.sidebar.error(f"Không xóa được database: {exc}")
 
     match = build_match(run_id, model_version)
 
@@ -115,6 +119,7 @@ def main():
                             "$group": {
                                 "_id": None,
                                 "total": {"$sum": 1},
+                                "flagged": _cnt(pred1),
                                 "tp": _cnt({"$and": [act1, pred1]}),
                                 "fp": _cnt({"$and": [{"$eq": ["$actual_class", 0]}, pred1]}),
                                 "fn": _cnt({"$and": [act1, {"$eq": ["$prediction", 0]}]}),
@@ -132,6 +137,11 @@ def main():
                         },
                     ]
                 )
+            )
+            recent_docs = (
+                list(col.find(match, {"_id": 0}).sort("processed_at", -1).limit(200))
+                if agg
+                else []
             )
         except PyMongoError as exc:
             st.error(f"Lỗi truy vấn MongoDB: {exc}")
@@ -155,9 +165,7 @@ def main():
         st.divider()
         # TODO(TEAM-HYBRID): Thêm bảng đối chiếu song song rf_v2 vs hybrid_v3 ở Chặng 4.
 
-        recent = pd.DataFrame(
-            list(col.find(match, {"_id": 0}).sort("processed_at", -1).limit(200))
-        )
+        recent = pd.DataFrame(recent_docs)
         if recent.empty:
             st.info("⏳ Chưa có giao dịch hiển thị...")
             return

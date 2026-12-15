@@ -8,7 +8,8 @@ networks:
     driver: bridge
 
 volumes:
-  # Giữ dữ liệu MongoDB không bị mất khi tắt/bật lại container
+  # Giữ dữ liệu Kafka, MongoDB và Spark checkpoint không bị mất khi tắt/bật lại container
+  kafka_data:
   mongo_data:
   spark_ckpt_rf_v2:
 
@@ -33,11 +34,14 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
       CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
     mem_limit: 900m
     healthcheck:
-      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      test: ["CMD", "nc", "-z", "127.0.0.1", "9092"]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -74,8 +78,8 @@ services:
       kafka:
         condition: service_healthy
     volumes:
-      # Gắn file CSV từ máy bạn vào container ở chế độ chỉ đọc (:ro)
-      - ./dataset/test_stream.csv:/app/data/test_stream.csv:ro
+      # Gắn thư mục dataset từ máy host vào container ở chế độ chỉ đọc (:ro)
+      - ./dataset:/app/data:ro
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       INPUT_TOPIC: transactions_input
@@ -92,7 +96,7 @@ services:
       - fraud_internal
       - fraud_external
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     depends_on:
       mongodb:
         condition: service_healthy

@@ -35,4 +35,14 @@ assert non_zero["recall"] == 80.0
 assert non_zero["avg_latency"] == 45.6
 assert non_zero["flagged_amount"] == 1234.5
 
+unlabeled = compute_metrics({"total": 1, "tp": 0, "fp": 0, "fn": 0, "tn": 0, "flagged": 1, "avg_latency": 12.0, "flagged_amount": 250.0})
+assert unlabeled["flagged"] == 1
+assert unlabeled["precision"] == 0.0
+assert unlabeled["recall"] == 0.0
+assert unlabeled["flagged_amount"] == 250.0
+
+mixed = compute_metrics({"total": 10, "tp": 2, "fp": 1, "fn": 1, "tn": 4, "flagged": 5, "avg_latency": 20.0, "flagged_amount": 500.0})
+assert mixed["flagged"] == 5
+assert abs(mixed["precision"] - (2 / 3 * 100.0)) < 1e-9
+
 print("test_dashboard.py: ALL PASSED")

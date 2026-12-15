@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 
@@ -15,17 +16,25 @@ def classify_risk(score: float, threshold: float) -> tuple[int, str]:
     return pred, ("MEDIUM" if pred == 1 else "LOW")
 
 
+def _finite(val) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
 def build_mongo_doc(row: dict, model_version: str, threshold: float, processed_at: float) -> dict:
     score = float(row["fraud_score"])
     pred, risk = classify_risk(score, threshold)
-    ev_ts = row.get("event_timestamp")
-    latency_ms = round((processed_at - float(ev_ts)) * 1000, 2) if ev_ts is not None else 0.0
-    raw_class = row.get("Class")
+    ev_ts = _finite(row.get("event_timestamp"))
+    latency_ms = round((processed_at - ev_ts) * 1000, 2) if ev_ts is not None else 0.0
+    raw_class = _finite(row.get("Class"))
+    raw_time = _finite(row.get("Time"))
     return {
         "transaction_id": str(row["transaction_id"]),
         "run_id": row.get("run_id") or "unknown",
         "model_version": model_version,
-        "Time": float(row["Time"]) if row.get("Time") is not None else None,
+        "Time": raw_time,
         "Amount": float(row["Amount"]),
         "actual_class": int(raw_class) if raw_class is not None else None,
         "prediction": pred,
@@ -33,7 +42,7 @@ def build_mongo_doc(row: dict, model_version: str, threshold: float, processed_a
         "risk_level": risk,
         "status": "FRAUD" if pred == 1 else "LEGIT",
         "degraded_mode": False,
-        "event_timestamp": float(ev_ts) if ev_ts is not None else processed_at,
+        "event_timestamp": ev_ts if ev_ts is not None else processed_at,
         "processed_at": processed_at,
         "latency_ms": latency_ms,
     }
@@ -81,7 +90,7 @@ def main():
 
     alert_producer = KafkaProducer(
         bootstrap_servers=bootstrap,
-        value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+        value_serializer=lambda v: json.dumps(v, allow_nan=False).encode("utf-8"),
         linger_ms=20,
     )
 
@@ -124,7 +133,12 @@ def main():
 
     valid_cond = F.col("transaction_id").isNotNull() & (F.length(F.trim(F.col("transaction_id"))) > 0)
     for c in FEATURE_COLS:
-        valid_cond = valid_cond & F.col(c).isNotNull() & ~F.isnan(F.col(c))
+        valid_cond = (
+            valid_cond
+            & F.col(c).isNotNull()
+            & ~F.isnan(F.col(c))
+            & ~F.col(c).isin(float("inf"), float("-inf"))
+        )
     clean = parsed.filter(valid_cond)
 
     scored = (
@@ -134,11 +148,12 @@ def main():
     )
 
     def process_batch(batch_df, batch_id):
-        processed_at = time.time()
-        # shortcut: toLocalIterator runs on driver (single-node Docker); switch to foreachPartition for a multi-node Spark cluster.
-        docs = [build_mongo_doc(r.asDict(), model_version, threshold, processed_at) for r in batch_df.toLocalIterator()]
-        if not docs:
+        # shortcut: collect() gathers micro-batch rows on driver (single-node Docker); switch to foreachPartition for a multi-node Spark cluster.
+        rows = batch_df.collect()
+        if not rows:
             return
+        processed_at = time.time()
+        docs = [build_mongo_doc(r.asDict(), model_version, threshold, processed_at) for r in rows]
         ops = [
             UpdateOne(
                 {"transaction_id": d["transaction_id"], "model_version": d["model_version"]},

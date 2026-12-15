@@ -50,13 +50,13 @@
 ## 3. Hiện trạng File, Container & Image thực tế
 
 - **Các file Docker đã tạo:**
-  - `docker-compose.yaml` (`fraud_internal`, `fraud_external`, `mongo_data`, `spark_ckpt_rf_v2`, `kafka`, `mongodb`, `producer`, `dashboard`, `consumer-rf-v2`)
+  - `docker-compose.yaml` (`fraud_internal`, `fraud_external`, `kafka_data`, `mongo_data`, `spark_ckpt_rf_v2`, `kafka`, `mongodb`, `producer`, `dashboard`, `consumer-rf-v2`)
   - `.dockerignore` (loại trừ `.git`, `*.ipynb`, `*.md`, `dataset/`, `aiven/`, `images/`, `models/`, `__pycache__/`, `*.pyc`, `.env`, `.venv/`, `.idea/`)
-  - `services/producer/app.py`, `services/producer/Dockerfile`, `services/producer/requirements.txt`
+  - `services/producer/app.py`, `services/producer/Dockerfile`, `services/producer/requirements.txt`, `services/producer/test_producer.py`
   - `services/dashboard/app.py`, `services/dashboard/Dockerfile`, `services/dashboard/requirements.txt`, `services/dashboard/test_dashboard.py`
   - `services/consumer/app.py`, `services/consumer/Dockerfile`, `services/consumer/requirements.txt`, `services/consumer/test_consumer.py`
-- **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `0.0.0.0:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`).
-- **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`429 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`).
+- **Container đang chạy:** `ie212-kafka` (`Up ... (healthy)`), `ie212-mongodb` (`Up ... (healthy)`), `ie212-dashboard` (`Up ... (healthy)`, `127.0.0.1:8501->8501/tcp`), `ie212-consumer-rf-v2` (`Up`, `restarts=0`).
+- **Image hiện có trên máy:** `apache/kafka:3.9.0` (`627 MB`), `mongo:7` (`1.19 GB`), `ie212-producer:latest` (`219 MB`), `ie212-dashboard:latest` (`871 MB`), `ie212-spark-consumer:latest` (`1.68 GB`).
 - **Tài nguyên gốc được giữ nguyên:** 4 notebook `.ipynb`, `models/fraud_rf_v2` (Spark `4.0.5`), `models/threshold.json` (`0.4698`), `dataset/test_stream.csv`, `aiven/`.
 
 ---
@@ -93,16 +93,14 @@ Select-String -Path services\*\*.py, docker-compose.yaml -Pattern "TODO\(TEAM-"
 
 ### Lỗi đã gặp & cách đã xử lý (Chặng 1 – 2.3)
 1. **Lỗi `KAFKA-18281` trên `apache/kafka:3.9.0`:** Kafka 3.9.0 cấm dùng `0.0.0.0` trong `KAFKA_LISTENERS` khi chạy KRaft → phải dùng `KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"`.
-2. **Quyền ghi dữ liệu Kafka:** `apache/kafka:3.9.0` chạy bằng user non-root `appuser`, nên không gắn volume ngoài vào `/var/lib/kafka/data` ở Chặng 1 để tránh lỗi `Permission denied` trên Windows/WSL2 (dữ liệu Kafka vẫn giữ khi `stop/start`, chỉ mất khi `down`).
+2. **Quyền ghi & lưu trữ dữ liệu Kafka:** `apache/kafka:3.9.0` chạy bằng user non-root `appuser`, nhưng thư mục `/var/lib/kafka/data` trong image đã cấp quyền `appuser:root` nên gắn **named volume** `kafka_data:/var/lib/kafka/data` kèm `KAFKA_LOG_DIRS: "/var/lib/kafka/data"` chạy ổn định không bị `Permission denied` như bind-mount host trên Windows/WSL2.
 3. **Vị trí file khi build Docker & `.dockerignore`:** `requirements.txt` phải đặt đúng trong `services/<tên>/`, và phải chặn `.venv/`, `.idea/` trong `.dockerignore` để không làm phình build context. Lưu ý: nếu `docker compose build` bị lỗi mà vẫn chạy `run`, Docker sẽ chạy lại image cũ còn lưu cache.
 4. **`pyspark.ml` bắt buộc cần `numpy`:** dù inference chạy trên JVM, `pyspark.ml.param` vẫn `import numpy` lúc khởi động → đã thêm `numpy` vào `services/consumer/requirements.txt`.
 5. **`ChecksumException` trên model Spark checkout bằng Windows Git:** Git đổi `*.txt` trong `models/` sang CRLF làm sai lệch file `.crc` → đã bật `spark.hadoop.fs.file.impl=org.apache.hadoop.fs.RawLocalFileSystem` trong `services/consumer/app.py`.
-6. **Tránh lệch offset Kafka vs Spark Checkpoint:** vì `kafka` chạy không volume còn `spark_ckpt_rf_v2` là Named Volume bền vững, luôn dùng `docker compose stop/start` (hoặc `docker compose down -v` khi muốn reset sạch cả 2).
+6. **Đồng bộ offset Kafka vs Spark Checkpoint:** cả `kafka` (`kafka_data`) và `consumer-rf-v2` (`spark_ckpt_rf_v2`) đều dùng named volume bền vững nên offset không bị lệch khi `docker compose down && docker compose up -d`; chỉ dùng `docker compose down -v` khi muốn reset sạch toàn bộ cụm.
 
 ### Trạng thái 6 nguyên tắc `/ponytail-audit` & Việc cần vá ở Chặng 3–5
-- **Đã áp dụng xong (Bước 2.2 – 2.3):** (1) Ghim Spark `4.0.5` + bake sẵn 11 JAR Kafka; (2) Chặn poison pill `NULL`/`NaN` trước `transform()`; (3) Named Volume checkpoint + `startingOffsets="earliest"` + unique index `(transaction_id, model_version)`; (4) Tái sử dụng 1 `MongoClient` & `KafkaProducer`; (5) Dashboard chỉ bật `tlsCAFile` khi có TLS, giữ CORS/XSRF mặc định, khóa nút xóa DB sau `ALLOW_DB_RESET=true` + checkbox; (6) Đã thêm `.env` và `.idea/` vào `.gitignore`.
-- **Cần vá khi sang Chặng 3 – 5:**
-  - Tối ưu healthcheck Kafka (giảm tần suất hoặc dùng `nc -z 127.0.0.1 9092` thay vì mở JVM `kafka-topics.sh` mỗi 10s) trước khi chạy đủ cụm 8 container ở Chặng 5.
+- **Đã áp dụng xong (Bước 2.2 – 2.3 & sửa PR #1):** (1) Ghim Spark `4.0.5` + bake sẵn 11 JAR Kafka; (2) Chặn poison pill `NULL`/`NaN`/`±Infinity` trước `transform()`, dùng `math.isfinite` ở `build_mongo_doc` và `allow_nan=False` ở JSON serializer; (3) Named Volume `kafka_data` + `spark_ckpt_rf_v2` + `startingOffsets="earliest"` + unique index `(transaction_id, model_version)`; (4) Tái sử dụng 1 `MongoClient` & `KafkaProducer`, kiểm `fut.get(timeout=10)` ở cả `producer` lẫn `consumer`, và đo `latency_ms` sau `collect()`; (5) Dashboard bind `127.0.0.1:8501:8501`, chỉ bật `tlsCAFile` khi có TLS, khóa nút xóa DB sau `ALLOW_DB_RESET=true` + checkbox, bọc `PyMongoError` cho cả `find`/`delete_many`; (6) Healthcheck `kafka` dùng `nc -z 127.0.0.1 9092` (không mở JVM phụ), bỏ `pandas` khỏi `producer` (image giảm từ `429 MB` → `219 MB`), mount `./dataset:/app/data:ro`, thêm `.env`/`.idea/` vào `.gitignore`.
 
 ---
 
@@ -127,6 +125,7 @@ docker compose exec mongodb bash -c "timeout 3 bash -c '</dev/tcp/1.1.1.1/443' &
 # Chạy self-check unit test trong container
 docker compose exec -T dashboard python test_dashboard.py
 docker compose exec -T consumer-rf-v2 python test_consumer.py
+docker compose --profile demo run --rm producer python test_producer.py
 
 # Tạm dừng cụm khi nghỉ (giữ nguyên dữ liệu MongoDB/Kafka/Checkpoint)
 docker compose stop
