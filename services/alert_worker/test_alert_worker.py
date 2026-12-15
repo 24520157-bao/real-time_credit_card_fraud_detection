@@ -2,10 +2,12 @@ from collections import OrderedDict
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 
-from kafka.structs import OffsetAndMetadata
+from kafka.errors import CommitFailedError, KafkaTimeoutError
+from kafka.structs import OffsetAndMetadata, TopicPartition
 
-from app import ALLOWED_FIELDS, mark_seen, parse_alert, send_alerts, update_ready_state
+from app import ALLOWED_FIELDS, mark_seen, parse_alert, process_once, send_alerts, update_ready_state
 
 # 1. Strips V1..V28 and arbitrary extra fields, keeping exact 11 ALLOWED_FIELDS (legacy rf_v2 maps risk_level -> risk_tier)
 dirty = json.dumps(
@@ -193,5 +195,139 @@ with tempfile.TemporaryDirectory() as tmpdir:
 
     failures = update_ready_state(True, failures, ready_file=ready_path)
     assert failures == 0 and os.path.exists(ready_path)
+
+# 8. Transient KafkaError on poll()/commit() keeps process & seen dedup alive and handles /tmp/ready safely
+class _FakeConsumer:
+    def __init__(self, poll_actions, commit_actions):
+        self._poll_actions = list(poll_actions)
+        self._commit_actions = list(commit_actions)
+        self.seeks = []
+
+    def poll(self, timeout_ms=1000):
+        action = self._poll_actions.pop(0)
+        if isinstance(action, Exception):
+            raise action
+        return action
+
+    def commit(self, offsets=None):
+        action = self._commit_actions.pop(0)
+        if isinstance(action, Exception):
+            raise action
+
+    def seek(self, tp, offset):
+        self.seeks.append((tp, offset))
+
+
+tp = TopicPartition("fraud_alerts", 0)
+msg = SimpleNamespace(offset=10, value=dirty)
+sleeps: list[int] = []
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    ready_path = os.path.join(tmpdir, "ready")
+    with open(ready_path, "w", encoding="utf-8"):
+        pass
+
+    # 8a. poll() KafkaTimeoutError x3 removes ready_path & backs off; empty poll {} restores it
+    fake_poll_err = _FakeConsumer(
+        [KafkaTimeoutError("t1"), KafkaTimeoutError("t2"), KafkaTimeoutError("t3"), {}],
+        [],
+    )
+    s_seen: OrderedDict = OrderedDict()
+    backoff, failures, send_failed = 1, 0, False
+    for expected_backoff in (2, 4, 8):
+        backoff, failures, send_failed = process_once(
+            fake_poll_err,
+            s_seen,
+            5000,
+            backoff,
+            failures,
+            send_failed,
+            lambda: False,
+            ready_file=ready_path,
+            sleep_fn=lambda s, _: sleeps.append(s),
+        )
+        assert backoff == expected_backoff and not send_failed
+    assert failures == 3 and not os.path.exists(ready_path) and sleeps == [1, 2, 4]
+
+    backoff, failures, send_failed = process_once(
+        fake_poll_err,
+        s_seen,
+        5000,
+        backoff,
+        failures,
+        send_failed,
+        lambda: False,
+        ready_file=ready_path,
+        sleep_fn=lambda s, _: sleeps.append(s),
+    )
+    assert backoff == 1 and failures == 0 and os.path.exists(ready_path)
+
+    # 8b. commit() CommitFailedError keeps seen intact so redelivery does not duplicate send_alerts()
+    sent_batches: list[list[dict]] = []
+    fake_commit_err = _FakeConsumer(
+        [{tp: [msg]}, {tp: [msg]}],
+        [CommitFailedError("rebalance"), None],
+    )
+    s_seen = OrderedDict()
+    backoff, failures, send_failed = process_once(
+        fake_commit_err,
+        s_seen,
+        5000,
+        1,
+        0,
+        False,
+        lambda: False,
+        send_fn=lambda batch: (sent_batches.append(batch), True)[1],
+        ready_file=ready_path,
+        sleep_fn=lambda s, _: sleeps.append(s),
+    )
+    assert len(sent_batches) == 1 and ("TX-1", "rf_v2") in s_seen and failures == 1 and backoff == 2
+
+    backoff, failures, send_failed = process_once(
+        fake_commit_err,
+        s_seen,
+        5000,
+        backoff,
+        failures,
+        send_failed,
+        lambda: False,
+        send_fn=lambda batch: (sent_batches.append(batch), True)[1],
+        ready_file=ready_path,
+        sleep_fn=lambda s, _: sleeps.append(s),
+    )
+    assert len(sent_batches) == 1 and failures == 0 and backoff == 1 and os.path.exists(ready_path)
+
+    # 8c. send_alerts() failure is NOT cleared by an empty poll()
+    fake_send_err = _FakeConsumer([{tp: [msg]}, {tp: [msg]}, {tp: [msg]}, {}], [])
+    s_seen = OrderedDict()
+    backoff, failures, send_failed = 1, 0, False
+    for _ in range(3):
+        backoff, failures, send_failed = process_once(
+            fake_send_err,
+            s_seen,
+            5000,
+            backoff,
+            failures,
+            send_failed,
+            lambda: False,
+            send_fn=lambda _: False,
+            ready_file=ready_path,
+            sleep_fn=lambda s, _: sleeps.append(s),
+        )
+    assert failures == 3 and send_failed and not os.path.exists(ready_path) and len(fake_send_err.seeks) == 3
+
+    backoff, failures, send_failed = process_once(
+        fake_send_err,
+        s_seen,
+        5000,
+        backoff,
+        failures,
+        send_failed,
+        lambda: False,
+        send_fn=lambda _: True,
+        ready_file=ready_path,
+        sleep_fn=lambda s, _: sleeps.append(s),
+    )
+    assert failures == 3 and send_failed and not os.path.exists(ready_path)
 
 print("test_alert_worker.py: ALL PASSED")
